@@ -1,7 +1,8 @@
 import { rgbToOklab, estimateBgColor, estimateBgSeeds} from './color.js';
 import { computeBg } from './bg.js';
 import { extractLineart, skeletonToStrokes, thinZhangSuen } from './lineart.js';
-import { chamferDist, binaryDilate } from './filters.js';
+import { chamferDist } from './filters.js';
+import { binaryDilate } from './cleanup.js';
 import { buildRegions } from './regions.js';
 import { buildGraph } from './graph.js';
 import { buildStage1Mask, S1 } from './mask.js';
@@ -263,7 +264,7 @@ function drawLayerPanel(canvasId, vec) {
   if (vec.underlay.d) ctx.fill(new Path2D(vec.underlay.d), 'evenodd');
   for (const l of vec.layers) {
     ctx.fillStyle = `rgb(${l.rgb[0]},${l.rgb[1]},${l.rgb[2]})`;
-    ctx.fill(new Path2D(l.d));
+    ctx.fill(new Path2D(l.d), 'evenodd');
   }
 }
 

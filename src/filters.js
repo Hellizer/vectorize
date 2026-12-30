@@ -1,3 +1,5 @@
+export { binaryDilate, binaryErode, morphClose as binaryClose } from './cleanup.js';
+
 export function maxFilter1D(src, dst, w, h, r) {
   const tmp = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -28,46 +30,6 @@ export function minFilter1D(src, dst, w, h, r) {
     for (let yy = y0; yy <= y1; yy++) { const v = tmp[yy * w + x]; if (v < m) m = v; }
     dst[y * w + x] = m;
   }
-}
-
-export function binaryDilate(mask, w, h, r) {
-  if (r <= 0) return mask;
-  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let v = 0;
-    const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
-    for (let xx = x0; xx <= x1; xx++) if (mask[y * w + xx]) { v = 1; break; }
-    tmp[y * w + x] = v;
-  }
-  for (let x = 0; x < w; x++) for (let y = 0; y < h; y++) {
-    let v = 0;
-    const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
-    for (let yy = y0; yy <= y1; yy++) if (tmp[yy * w + x]) { v = 1; break; }
-    out[y * w + x] = v;
-  }
-  return out;
-}
-
-export function binaryErode(mask, w, h, r) {
-  if (r <= 0) return mask;
-  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let v = 1;
-    const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
-    for (let xx = x0; xx <= x1; xx++) if (!mask[y * w + xx]) { v = 0; break; }
-    tmp[y * w + x] = v;
-  }
-  for (let x = 0; x < w; x++) for (let y = 0; y < h; y++) {
-    let v = 1;
-    const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
-    for (let yy = y0; yy <= y1; yy++) if (!tmp[yy * w + x]) { v = 0; break; }
-    out[y * w + x] = v;
-  }
-  return out;
-}
-
-export function binaryClose(mask, w, h, r) {
-  return binaryErode(binaryDilate(mask, w, h, r), w, h, r);
 }
 
 // distance transform: mask=1 -> distance to nearest 0 pixel.

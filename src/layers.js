@@ -1,35 +1,16 @@
 // src/layers.js
 // Слойная векторизация (paint-order): подложка цвета lineart + цветовые слои поверх.
-// Каждая область — замкнутый полигон; нижние слои заливаются без дырок,
-// верхние перекрывают их. Ink-барьер исключает линии из цветовых областей,
+// Каждая область состоит из замкнутых контуров, включая отверстия.
+// Ink-барьер исключает линии из цветовых областей,
 // поэтому подложка просвечивает в виде контура/линий. Порядок: большие слои ниже.
 //
-// Этап A: апскейл маски (FC.upscale) → гауссово поле → marching squares →
-// замкнутые субпиксельные полигоны → фитинг кубических Безье с защитой углов.
+// Апскейл маски → поле расстояний → marching squares → кривые Безье.
 
 import { buildRegions } from './regions.js';
 import { oklabToRgb } from './color.js';
-import { binaryDilate } from './filters.js';
-
-// ============ настройки (крутятся из консоли, затем «Пересчитать») ============
-const FC = (globalThis.FC ||= {});
-FC.smoothSigma ??= 1.8;  // σ размытия маски перед трассировкой (в пикселях кадра)
-FC.isoLevel    ??= 0.5;  // уровень изолинии
-FC.underlayEps ??= 0.4;  // RDP-фильтр пыли подложки
-FC.celEps      ??= 0.4;  // RDP-фильтр пыли селеев
-FC.curveEps    ??= 1.3;  // допуск кубика — главный компромисс кривизны
-FC.lineEps     ??= 0.35; // что прямее этого — то прямая
-FC.useSubpixel ??= true; // false → старая трассировка traceLoops (fallback)
-FC.cornerAngle ??= 100;  // острее этого угла — жёсткий угол, градусы
-FC.upscale     ??= 2;    // апскейл маски перед трассировкой (1 = выкл, 2–3 разумно)
-
-// VS — плотность точек контура относительно выходных пикселей.
-// Все «окна в точках» умножают на неё, допуски (в px) — нет.
-let VS = 1;
-
-// точка — либо массив [x, y] (старая трассировка), либо объект {x, y} (субпиксель)
-const PX = p => Array.isArray(p) ? p[0] : p.x;
-const PY = p => Array.isArray(p) ? p[1] : p.y;
+import { rdpClosed, traceMaskLoops, traceSmoothLoops } from './trace.js';
+import { binaryDilate, loopArea, isNeedle, morphClose } from './cleanup.js';
+import { FC, getVS } from './config.js';
 
 const _sub  = (a, b) => ({ x: a.x - b.x, y: a.y - b.y });
 const _add  = (a, b) => ({ x: a.x + b.x, y: a.y + b.y });
@@ -56,8 +37,8 @@ function _cubic(p0, p1, p2, p3, t) {
 
 function _cubicDist(p, p0, p1, p2, p3) {
   let best = Infinity;
-  for (let i = 0; i <= 16; i++) {
-    const c = _cubic(p0, p1, p2, p3, i / 16);
+  for (let i = 0; i <= 24; i++) {
+    const c = _cubic(p0, p1, p2, p3, i / 24);
     const dd = Math.hypot(p.x - c.x, p.y - c.y);
     if (dd < best) best = dd;
   }
@@ -80,6 +61,20 @@ function _smoothRun(pts, w) {
   out[0] = pts[0]; out[n - 1] = pts[n - 1];
   return out;
 }
+function _smoothRunClosed(pts, w) {
+  const n = pts.length;
+  if (n < 5 || w < 1) return pts;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    let sx = 0, sy = 0;
+    for (let j = -w; j <= w; j++) {
+      const k = ((i + j) % n + n) % n;
+      sx += pts[k].x; sy += pts[k].y;
+    }
+    out[i] = { x: sx / (2 * w + 1), y: sy / (2 * w + 1) };
+  }
+  return out;
+}
 
 // фитинг открытого прогона: emits ['L', p] или ['C', p1, p2, p3]
 // оценка ошибки — по сглаженной копии, сплит и выдача — по исходной
@@ -87,25 +82,47 @@ function fitRun(pts, out) {
   const n = pts.length;
   if (n < 2) return;
   if (n === 2) { out.push(['L', pts[1]]); return; }
-  const sp = _smoothRun(pts, Math.max(1, Math.round(FC.smoothSigma * 0.8 * VS)));
+
+  const scale = getVS();
+  const sp = _smoothRun(pts, Math.max(1, Math.round(FC.smoothSigma * 0.8 * scale)));
   const p0 = sp[0], p3 = sp[n - 1];
-  // 1) прямая — с жёстким допуском
+
+  let arc = 0;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const p = sp[i];
+    if (i > 0) arc += Math.hypot(p.x - sp[i - 1].x, p.y - sp[i - 1].y);
+    if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+  }
+
+  // 1) прямая
   let cMax = 0, cIdx = 1;
   for (let i = 1; i < n - 1; i++) {
     const e = _chordDist(sp[i], p0, p3);
     if (e > cMax) { cMax = e; cIdx = i; }
   }
   if (cMax <= FC.lineEps) { out.push(['L', p3]); return; }
-  // 2) кубик: касательные по «руке», перебор длины ручек
-  const armT = Math.max(2, Math.round(FC.smoothSigma * 1.5 * VS));
+
+  // 2) кубик: ручки от длины ДУГИ (не хорды — иначе на полукольцах ручки схлопываются)
+  const armT = Math.max(2, Math.round(FC.smoothSigma * 1.5 * scale));
   const i1 = Math.min(armT, n - 2), i2 = Math.max(n - 1 - armT, 1);
   const tl = _norm(_sub(sp[i1], sp[0]));
   const tr = _norm(_sub(sp[i2], sp[n - 1]));
-  const h  = Math.hypot(p3.x - p0.x, p3.y - p0.y) / 3;
+  const chord = Math.hypot(p3.x - p0.x, p3.y - p0.y);
+  const h = Math.max(1e-3, Math.min(arc / 3, Math.max(chord, FC.curveEps * 3) / 3));
+
+  // контрольные точки не должны выходить за габариты прогона (+ запас) —
+  // защита от «лучей», если угол где-то не пойман
+  const pad = Math.max(4, FC.curveEps * 4);
+  const bL = minX - pad, bR = maxX + pad, bT = minY - pad, bB = maxY + pad;
+
   let bestE = Infinity, bestP1 = null, bestP2 = null, bestKIdx = cIdx;
-  for (let k = 0.4; k <= 1.6 + 1e-9; k += 0.15) {
+  for (let k = 0.3; k <= 1.8 + 1e-9; k += 0.15) {
     const q1 = _add(p0, _mul(tl, h * k));
     const q2 = _add(p3, _mul(tr, h * k));
+    if (q1.x < bL || q1.x > bR || q1.y < bT || q1.y > bB) continue;
+    if (q2.x < bL || q2.x > bR || q2.y < bT || q2.y > bB) continue;
     let e = 0, ki = cIdx;
     for (let i = 1; i < n - 1; i++) {
       const d = _cubicDist(sp[i], p0, q1, q2, p3);
@@ -113,405 +130,80 @@ function fitRun(pts, out) {
     }
     if (e < bestE) { bestE = e; bestP1 = q1; bestP2 = q2; bestKIdx = ki; }
   }
-  if (bestE <= FC.curveEps) { out.push(['C', bestP1, bestP2, p3]); return; }
-  // 3) сплит там, где кубик ошибается сильнее всего
-  const splitI = Math.max(1, Math.min(n - 2, bestKIdx));
+  if (bestP1 && bestE <= FC.curveEps) { out.push(['C', bestP1, bestP2, p3]); return; }
+
+  // 3) сплит в худшей точке
+  const splitI = Math.max(1, Math.min(n - 2, bestP1 ? bestKIdx : cIdx));
   fitRun(pts.slice(0, splitI + 1), out);
   fitRun(pts.slice(splitI), out);
 }
 
-function polyToCurve(pts) {
-  const n = pts.length;
-  if (n < 4) return '';
+function polyToCurve(loop) {
+  const n = loop.length - 1;
+  if (n < 3) return '';
+  const pts = loop.slice(0, n);
 
-  // углы — по сглаженному контуру, с подавлением не-минимумов
-  const arm = Math.max(3, Math.round(FC.smoothSigma * 2.5 * VS));
-  const wrap = (j, m) => ((j % m) + m) % m; // кольцевой индекс, безопасный для отрицательных
-  const spts = _smoothRun(pts, arm);
-  const angs = new Float32Array(n).fill(180);
+  const wrap = (j) => ((j % n) + n) % n;
+  const arm = Math.min(Math.floor(n / 3), Math.max(3, Math.round(FC.smoothSigma * 2.5 * getVS())));
+  const spts = _smoothRunClosed(pts, arm - 1);
+
+  // поворот контура: 0 — прямая, 90 — прямой угол, 180 — шпилька
+  const angs = new Float32Array(n);
   for (let i = 0; i < n; i++) {
-    const v1 = _sub(spts[i], spts[wrap(i - arm, n)]);
-    const v2 = _sub(spts[wrap(i + arm, n)], spts[i]);
+    const v1 = _sub(spts[i], spts[wrap(i - arm)]);
+    const v2 = _sub(spts[wrap(i + arm)], spts[i]);
     const l1 = _len(v1), l2 = _len(v2);
-    if (l1 < 1e-6 || l2 < 1e-6) continue;
+    if (l1 < 1e-6 || l2 < 1e-6) { angs[i] = 0; continue; }
     const cos = (v1.x * v2.x + v1.y * v2.y) / (l1 * l2);
     angs[i] = Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
   }
+  // угол — локальный МАКСИМУМ поворота, и не меньше порога
   const isCorner = new Array(n).fill(false);
   for (let i = 0; i < n; i++) {
-    if (angs[i] >= FC.cornerAngle) continue;
-    let isMin = true;
-    for (let d = -arm; d <= arm && isMin; d++) {
+    if (angs[i] < FC.cornerAngle) continue;
+    let isMax = true;
+    for (let d = -arm; d <= arm; d++) {
       if (d === 0) continue;
-      if (angs[wrap(i + d, n)] < angs[i]) isMin = false;
+      if (angs[wrap(i + d)] > angs[i]) { isMax = false; break; }
     }
-    isCorner[i] = isMin;
+    isCorner[i] = isMax;
+  }
+  let corners = [];
+  for (let i = 0; i < n; i++) if (isCorner[i]) corners.push(i);
+  if (corners.length === 1) {
+    // одного угла мало: ставим второй «искусственный» на противоположной стороне
+    corners.push((corners[0] + (n >> 1)) % n);
+    corners.sort((a, b) => a - b);
   }
 
-  const corners = [];
-  for (let i = 0; i < n; i++) if (isCorner[i]) corners.push(i);
-
-  const fx = (p) => PX(p).toFixed(2), fy = (p) => PY(p).toFixed(2);
-  let d;
-  const s0 = corners.length >= 2 ? corners[0] : 0;
-  d = 'M' + fx(pts[s0]) + ' ' + fy(pts[s0]);
-
+  const fx = p => p.x.toFixed(2), fy = p => p.y.toFixed(2);
+  let d = '';
   const emit = (arr) => {
     const segs = [];
     fitRun(arr, segs);
     for (const s of segs) {
-      if (s[0] === 'L')
-        d += 'L' + fx(s[1]) + ' ' + fy(s[1]);
-      else
-        d += 'C' + fx(s[1]) + ' ' + fy(s[1]) + ' '
-                  + fx(s[2]) + ' ' + fy(s[2]) + ' '
-                  + fx(s[3]) + ' ' + fy(s[3]);
+      if (s[0] === 'L') d += 'L' + fx(s[1]) + ' ' + fy(s[1]);
+      else d += 'C' + fx(s[1]) + ' ' + fy(s[1]) + ' ' + fx(s[2]) + ' ' + fy(s[2]) + ' ' + fx(s[3]) + ' ' + fy(s[3]);
     }
   };
 
   if (corners.length < 2) {
-    emit(pts); // весь контур — один плавный прогон
+    const arr = pts.concat([pts[0]]);
+    d = 'M' + fx(arr[0]) + ' ' + fy(arr[0]);
+    emit(arr);
   } else {
+    const s0 = corners[0];
+    d = 'M' + fx(pts[s0]) + ' ' + fy(pts[s0]);
     for (let k = 0; k < corners.length; k++) {
       const s = corners[k], e = corners[(k + 1) % corners.length];
-      const len = (e - s + n) % n;
-      if (len === 0) continue;
-      if (len === 1) { d += 'L' + fx(pts[e]) + ' ' + fy(pts[e]); continue; }
+      let len = e - s; if (len <= 0) len += n;
+      if (len < 1) continue;
       const arr = [];
-      for (let i = 0; i <= len; i++) arr.push(pts[(s + i) % n]);
+      for (let i = 0; i <= len; i++) arr.push(pts[wrap(s + i)]);
       emit(arr);
     }
   }
   return d + 'Z';
-}
-
-function loopArea(pts) {
-  let s = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const a = pts[i], b = pts[(i + 1) % pts.length];
-    s += PX(a) * PY(b) - PX(b) * PY(a);
-  }
-  return s / 2;
-}
-
-// Marching squares по сетке углов пикселей (fallback). Возвращает замкнутые
-// контуры в координатах пикселей (целые/полуцелые).
-function traceLoops(mask, W, H) {
-  const adj = new Map();
-  const edges = [];
-  const add = (a, b) => {
-    const id = edges.length;
-    edges.push([a, b]);
-    const ka = a[0] + ',' + a[1], kb = b[0] + ',' + b[1];
-    let la = adj.get(ka); if (!la) { la = []; adj.set(ka, la); } la.push(id);
-    let lb = adj.get(kb); if (!lb) { lb = []; adj.set(kb, lb); } lb.push(id);
-  };
-  const ins = (x, y) => (x < 0 || y < 0 || x >= W || y >= H) ? 0 : mask[y * W + x];
-  for (let y = -1; y < H; y++) {
-    for (let x = -1; x < W; x++) {
-      const tl = ins(x, y), tr = ins(x + 1, y), br = ins(x + 1, y + 1), bl = ins(x, y + 1);
-      const c = tl | (tr << 1) | (br << 2) | (bl << 3);
-      if (c === 0 || c === 15) continue;
-      const T = [2 * x + 1, 2 * y], R = [2 * x + 2, 2 * y + 1], B = [2 * x + 1, 2 * y + 2], L = [2 * x, 2 * y + 1];
-      switch (c) {
-        case 1: add(L, T); break;
-        case 2: add(T, R); break;
-        case 3: add(L, R); break;
-        case 4: add(R, B); break;
-        case 5: add(L, T); add(R, B); break;
-        case 6: add(T, B); break;
-        case 7: add(L, B); break;
-        case 8: add(B, L); break;
-        case 9: add(T, B); break;
-        case 10: add(T, R); add(B, L); break;
-        case 11: add(R, B); break;
-        case 12: add(R, L); break;
-        case 13: add(T, R); break;
-        case 14: add(T, L); break;
-      }
-    }
-  }
-  const used = new Uint8Array(edges.length);
-  const loops = [];
-  for (let e0 = 0; e0 < edges.length; e0++) {
-    if (used[e0]) continue;
-    const pts = [];
-    let e = e0;
-    let v = edges[e0][0];
-    const startKey = v[0] + ',' + v[1];
-    for (;;) {
-      used[e] = 1;
-      pts.push([edges[e][0][0] / 2, edges[e][0][1] / 2]);
-      const a = edges[e][0], b = edges[e][1];
-      v = (a[0] === v[0] && a[1] === v[1]) ? b : a;
-      if (v[0] + ',' + v[1] === startKey) break;
-      const list = adj.get(v[0] + ',' + v[1]) || [];
-      let ne = -1;
-      for (let q = 0; q < list.length; q++) if (!used[list[q]]) { ne = list[q]; break; }
-      if (ne < 0) break;
-      e = ne;
-    }
-    if (pts.length >= 3) loops.push(pts);
-  }
-  return loops;
-}
-
-function rdp(pts, eps) {
-  const n = pts.length;
-  if (n <= 2) return pts;
-  const keep = new Uint8Array(n);
-  keep[0] = keep[n - 1] = 1;
-  const stack = [[0, n - 1]], eps2 = eps * eps;
-  while (stack.length) {
-    const [a, b] = stack.pop();
-    if (b - a < 2) continue;
-    const ax = PX(pts[a]), ay = PY(pts[a]), bx = PX(pts[b]), by = PY(pts[b]);
-    const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
-    let md = -1, idx = -1;
-    for (let i = a + 1; i < b; i++) {
-      const px = PX(pts[i]), py = PY(pts[i]);
-      let d2;
-      if (len2 < 1e-9) d2 = (px - ax) ** 2 + (py - ay) ** 2;
-      else {
-        let t = ((px - ax) * dx + (py - ay) * dy) / len2;
-        t = t < 0 ? 0 : t > 1 ? 1 : t;
-        d2 = (px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2;
-      }
-      if (d2 > md) { md = d2; idx = i; }
-    }
-    if (md > eps2 && idx > 0) {
-      keep[idx] = 1;
-      stack.push([a, idx], [idx, b]);
-    }
-  }
-  const out = [];
-  for (let i = 0; i < n; i++) if (keep[i]) out.push(pts[i]);
-  return out;
-}
-
-function rdpClosed(pts, eps) {
-  if (pts.length <= 3) return pts;
-  const s = rdp(pts.concat([pts[0]]), eps);
-  s.pop();
-  // замыкаем: копия первой точки в конец (Z в SVG добавит нулевой отрезок)
-  s.push(Array.isArray(s[0]) ? s[0].slice() : { x: s[0].x, y: s[0].y, key: s[0].key });
-  return s.length >= 4 ? s : pts;
-}
-
-function loopsToPath(polys) {
-  let d = '', skipped = 0;
-  for (const p of polys) {
-    const a = p[0], b = p[p.length - 1];
-    const dx = PX(a) - PX(b), dy = PY(a) - PY(b);
-    if (dx * dx + dy * dy > 4) { skipped++; continue; } // зазор > 2 px — не кольцо
-    d += polyToCurve(p);
-  }
-  if (skipped) console.warn('[FC] незамкнутых полигонов пропущено:', skipped);
-  return d;
-}
-
-function binaryErode(mask, W, H, r) {
-  const inv = new Uint8Array(W * H);
-  for (let i = 0; i < W * H; i++) inv[i] = mask[i] ? 0 : 1;
-  const d = binaryDilate(inv, W, H, r);
-  const out = new Uint8Array(W * H);
-  for (let i = 0; i < W * H; i++) out[i] = d[i] ? 0 : 1;
-  return out;
-}
-function morphClose(mask, W, H, r) {
-  return binaryErode(binaryDilate(mask, W, H, r), W, H, r);
-}
-
-// ============ субпиксельная трассировка: апскейл + гаусс + marching squares ===
-
-function _gaussK1D(sigma) {
-  const r = Math.max(1, Math.ceil(sigma * 2.5));
-  const k = new Float32Array(2 * r + 1);
-  let s = 0;
-  for (let i = -r; i <= r; i++) { const v = Math.exp(-(i * i) / (2 * sigma * sigma)); k[i + r] = v; s += v; }
-  for (let i = 0; i < k.length; i++) k[i] /= s;
-  return { k, r };
-}
-
-// билинейный апскейл маски в S раз (значения 0..1 — мягкие края между пикселями)
-function upscaleMask(mask, W, H, S) {
-  const w2 = W * S, h2 = H * S;
-  const out = new Float32Array(w2 * h2);
-  for (let y2 = 0; y2 < h2; y2++) {
-    const fy = (y2 + 0.5) / S - 0.5;
-    const y0 = Math.floor(fy), ty = Math.max(0, Math.min(1, fy - y0));
-    const ya = Math.max(0, Math.min(H - 1, y0));
-    const yb = Math.max(0, Math.min(H - 1, y0 + 1));
-    const ra = ya * W, rb = yb * W;
-    for (let x2 = 0; x2 < w2; x2++) {
-      const fx = (x2 + 0.5) / S - 0.5;
-      const x0 = Math.floor(fx), tx = Math.max(0, Math.min(1, fx - x0));
-      const xa = Math.max(0, Math.min(W - 1, x0));
-      const xb = Math.max(0, Math.min(W - 1, x0 + 1));
-      const a = mask[ra + xa], b = mask[ra + xb];
-      const c = mask[rb + xa], dd = mask[rb + xb];
-      out[y2 * w2 + x2] = (a + (b - a) * tx) * (1 - ty) + (c + (dd - c) * tx) * ty;
-    }
-  }
-  return out;
-}
-
-// мягкая маска (Uint8 или Float32) → поле 0..1 (разделимое размытие, края replicate)
-function maskToField(mask, W, H, sigma) {
-  const { k, r } = _gaussK1D(sigma);
-  const tmp = new Float32Array(W * H), out = new Float32Array(W * H);
-  for (let y = 0; y < H; y++) {
-    const row = y * W;
-    for (let x = 0; x < W; x++) {
-      let a = 0;
-      for (let i = -r; i <= r; i++) a += mask[row + Math.min(W - 1, Math.max(0, x + i))] * k[i + r];
-      tmp[row + x] = a;
-    }
-  }
-  for (let x = 0; x < W; x++) {
-    for (let y = 0; y < H; y++) {
-      let a = 0;
-      for (let i = -r; i <= r; i++) a += tmp[Math.min(H - 1, Math.max(0, y + i)) * W + x] * k[i + r];
-      out[y * W + x] = a;
-    }
-  }
-  return out;
-}
-
-// marching squares по полю → замкнутые субпиксельные полигоны [{x, y}]
-// точки адресуются ребром сетки: у каждого ребра ровно одно пересечение
-function traceFieldLoops(field, W, H, level) {
-  const lerp = (a, b) => {
-    const d = b - a;
-    if (Math.abs(d) < 1e-6) return 0.5;
-    let t = (level - a) / d;
-    return t < 0 ? 0 : t > 1 ? 1 : t;
-  };
-  const pts = new Map();
-  const hPt = (x, y, t) => {
-    const k = 2 * (y * W + x);
-    let p = pts.get(k);
-    if (!p) { p = { x: x + t, y, key: k }; pts.set(k, p); }
-    return p;
-  };
-  const vPt = (x, y, t) => {
-    const k = 2 * (y * W + x) + 1;
-    let p = pts.get(k);
-    if (!p) { p = { x, y: y + t, key: k }; pts.set(k, p); }
-    return p;
-  };
-
-  const segs = [];
-  for (let y = 0; y < H - 1; y++) {
-    for (let x = 0; x < W - 1; x++) {
-      const f00 = field[y * W + x],       f10 = field[y * W + x + 1];
-      const f01 = field[(y + 1) * W + x], f11 = field[(y + 1) * W + x + 1];
-      const idx = (f00 > level ? 1 : 0) | (f10 > level ? 2 : 0) |
-                  (f11 > level ? 4 : 0) | (f01 > level ? 8 : 0);
-      if (idx === 0 || idx === 15) continue;
-      const T = hPt(x, y,     lerp(f00, f10));
-      const B = hPt(x, y + 1, lerp(f01, f11));
-      const L = vPt(x,     y, lerp(f00, f01));
-      const R = vPt(x + 1, y, lerp(f10, f11));
-      switch (idx) {
-        case 1:  segs.push([T, L]); break;
-        case 14: segs.push([L, T]); break;
-        case 2:  segs.push([R, T]); break;
-        case 13: segs.push([T, R]); break;
-        case 3:  segs.push([R, L]); break;
-        case 12: segs.push([L, R]); break;
-        case 4:  segs.push([B, R]); break;
-        case 11: segs.push([R, B]); break;
-        case 6:  segs.push([B, T]); break;
-        case 9:  segs.push([T, B]); break;
-        case 7:  segs.push([B, L]); break;
-        case 8:  segs.push([L, B]); break;
-        case 5:  segs.push([T, L], [B, R]); break;
-        case 10: segs.push([R, T], [L, B]); break;
-      }
-    }
-  }
-
-  const used = new Uint8Array(segs.length);
-  const starts = new Map();
-  segs.forEach((s, i) => {
-    let a = starts.get(s[0].key); if (!a) starts.set(s[0].key, a = []);
-    a.push(i);
-  });
-
-  const loops = [];
-  let broken = 0;
-  for (let i = 0; i < segs.length; i++) {
-    if (used[i]) continue;
-    used[i] = 1;
-    const loop = [segs[i][0], segs[i][1]];
-    const start = segs[i][0];
-    let cur = segs[i][1];
-    let guard = segs.length + 8;
-    while (guard-- > 0 && cur.key !== start.key) {
-      const cands = starts.get(cur.key) || [];
-      let ni = -1;
-      for (const si of cands) if (!used[si]) { ni = si; break; }
-      if (ni < 0) { broken++; break; }
-      used[ni] = 1;
-      cur = segs[ni][1];
-      loop.push(cur);
-    }
-    if (loop.length >= 4 && cur.key === start.key) loops.push(loop);
-  }
-  if (broken) console.warn('[FC] разорванных цепочек:', broken);
-  return loops;
-}
-
-function _polyArea2(loop) {
-  let s = 0;
-  for (let i = 0, n = loop.length, j = n - 1; i < n; j = i++)
-    s += (loop[j].x + loop[i].x) * (loop[j].y - loop[i].y);
-  return Math.abs(s) / 2;
-}
-
-// вход: бинарная маска → сглаженные субпиксельные упрощённые циклы [{x, y}]
-function traceSmoothLoops(mask, W, H, opts = {}) {
-  const sigma   = opts.sigma   ?? FC.smoothSigma;
-  const level   = opts.level   ?? FC.isoLevel;
-  const eps     = opts.eps     ?? FC.underlayEps;
-  const minArea = opts.minArea ?? 4;
-
-  const S = Math.max(1, Math.round(FC.upscale || 1));
-  VS = S;
-
-  let pw = W, ph = H, src;
-  if (S > 1) { src = upscaleMask(mask, W, H, S); pw = W * S; ph = H * S; }
-  else src = mask;
-
-  // рамка: толщина должна гасить поле до нуля задолго до края массива
-  const padW = Math.max(2, Math.ceil(2.5 * sigma * S));
-  const PW = pw + 2 * padW, PH = ph + 2 * padW;
-  const padded = new Float32Array(PW * PH);
-  for (let y = 0; y < ph; y++) {
-    const s = y * pw, d = (y + padW) * PW + padW;
-    for (let x = 0; x < pw; x++) padded[d + x] = src[s + x];
-  }
-
-  // σ в масштабе апскейла: сглаживание остаётся тем же в пикселях кадра
-  const field = maskToField(padded, PW, PH, sigma * S);
-  const out = [];
-  for (const loop of traceFieldLoops(field, PW, PH, level)) {
-    if (_polyArea2(loop) < minArea * S * S) continue;
-    // внешний контур рамки — выкидываем касанием края
-
-    let touches = false;
-    for (const p of loop) {
-      if (p.x < 1 || p.y < 1 || p.x > PW - 1 || p.y > PH - 1) { touches = true; break; }
-    }
-    if (touches) continue;
-    for (let i = 0; i < loop.length; i++) {
-      loop[i].x = (loop[i].x - padW) / S;
-      loop[i].y = (loop[i].y - padW) / S;
-    }
-    out.push(rdpClosed(loop, eps));
-  }
-  return out;
 }
 
 function largestLoop(loops) {
@@ -619,7 +311,6 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     opts: { method: 'ring', kAuto: false, K: Math.max(2, K), epochs: 20, target: 1.6, minAreaPct: 0.0005, tol: 0, sim: 0, cleanIters: 1, seed: 1 }
   });
   const R0 = reg.R, comp0 = reg.comp, area0 = reg.area, lm = reg.labMean;
-  let layersCount = 0, underPts = 0;
 
   // --- 4) рёбра RAG (только через не-ink границы)
   const emap = new Map();
@@ -757,18 +448,21 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     let loops;
     if (FC.useSubpixel) {
       loops = traceSmoothLoops(m, bw, bh, { eps: celEps, minArea: 4 })
-        .map(l => l.map(p => ({ x: p.x + x0, y: p.y + y0 })));
+        .filter(l => !isNeedle(l));
     } else {
-      loops = traceLoops(m, bw, bh).map(l => l.map(p => [p[0] + x0, p[1] + y0]));
+      loops = traceMaskLoops(m, bw, bh).map(l => rdpClosed(l, celEps));
     }
     if (!loops.length) continue;
+    loops = loops.map(loop => loop.map(p => ({ x: p.x + x0, y: p.y + y0 })));
+    const d = loops.map(polyToCurve).join('');
+    if (!d) continue;
     const poly = largestLoop(loops); // крупнейший контур — только для статистики
     const rgb = oklabToRgb(sL[r] / area[r], sA[r] / area[r], sB[r] / area[r]);
     layers.push({
       area: a,
       rgb: [Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])],
       poly,
-      d: loopsToPath(loops) // ВСЕ циклы региона: evenodd закрывает дырки
+      d
     });
     const nPts = loops.reduce((s, l) => s + l.length, 0);
     ptsSum += nPts;
@@ -777,7 +471,7 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     if (poly.length <= 16) le16++;
   }
   layers.sort((p, q) => q.area - p.area);
-  layersCount = layers.length;
+  const layersCount = layers.length;
 
   // --- 7) подложка
   let underLoopsArr;
@@ -785,16 +479,16 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     // морфологическое закрытие: щели в 1 px (штрихи lineart насквозь) затягиваются
     underLoopsArr = traceSmoothLoops(
       morphClose(fg, W, H, 1),
-      W, H, { eps: FC.underlayEps, minArea: underlayMinArea }
-    );
+      W, H, { eps: underEps, minArea: underlayMinArea }
+    ).filter(l => !isNeedle(l));
   } else {
-    underLoopsArr = traceLoops(fg, W, H)
+    underLoopsArr = traceMaskLoops(fg, W, H)
       .filter(l => Math.abs(loopArea(l)) >= underlayMinArea)
       .map(l => rdpClosed(l, underEps));
   }
-  const underlayD = loopsToPath(underLoopsArr);
+  const underlayD = underLoopsArr.map(polyToCurve).join('');
   const underLoops = underLoopsArr.length;
-  underPts = underLoopsArr.reduce((s, l) => s + l.length, 0);
+  const underPts = underLoopsArr.reduce((s, l) => s + l.length, 0);
 
   const ms = Math.round(performance.now() - t0);
   return {

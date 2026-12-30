@@ -1,4 +1,5 @@
-import { maxFilter1D, minFilter1D, binaryDilate, chamferDist, gaussianBlur1D } from './filters.js';
+import { maxFilter1D, minFilter1D, chamferDist, gaussianBlur1D } from './filters.js';
+import { binaryDilate } from './cleanup.js';
 
 const DX8 = [1, 1, 0, -1, -1, -1, 0, 1];
 const DY8 = [0, 1, 1, 1, 0, -1, -1, -1];
