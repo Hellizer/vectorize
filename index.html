@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Flat Colors V5 — этап 1 (маска) + граф + lineart</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<h2>Flat Colors V5 · этап 1: маска объект/фон → этап 2: граф/lineart</h2>
+<div class="sub">Этап 1: фон (барьерный флуд от рамки + замкнутые просветы POCKET) / OBJECT. Этап 2: SOM по объекту с тем же K → внутренние классы, штрихи, кривые.</div>
+
+<div class="controls">
+  <input type="file" id="file" accept="image/*">
+  <label>макс. сторона
+    <select id="maxdim"><option value="900">900</option><option value="1400" selected>1400</option><option value="0">нативная</option></select>
+  </label>
+  <label><input type="checkbox" id="removeBg" checked> убрать фон (flood, fallback)</label>
+  <label><input type="checkbox" id="shadowFlood" checked> убрать тени/градиент фона</label>
+  <label><input type="checkbox" id="useGraphSil" checked> этап 1: BG/POCKET</label>
+  <button id="run">Пересчитать</button>
+</div>
+
+<div class="controls sub">
+  <label>фон tol <input type="range" id="bgtol" min="0.5" max="4" step="0.1" value="1.5"><span id="bgtolv">1.5</span></label>
+  <label>кайма px <input type="range" id="bgrim" min="0" max="4" step="1" value="2"><span id="bgrimv">2</span></label>
+  <span class="gap"></span>
+  <label>valley радиус <input type="range" id="lineR" min="1" max="5" step="1" value="2"><span id="lineRv">2</span></label>
+  <label>valley порог <input type="range" id="lineT" min="0.02" max="0.25" step="0.005" value="0.085"><span id="lineTv">0.085</span></label>
+  <label>сглаживание L px <input type="range" id="smoothL" min="0" max="4" step="0.25" value="1"><span id="smoothLv">1.00</span></label>
+</div>
+
+<details class="adv" open>
+  <summary>Этап 1: маска объект/фон (барьерный флуд от рамки + POCKET)</summary>
+  <div class="controls sub">
+    <label>shadow→bg share <input type="range" id="s1_valley" min="0.05" max="0.8" step="0.05" value="0.30"><span id="s1_valleyv">0.30</span></label>
+    <label>pocket contrast ΔE <input type="range" id="s1_delta" min="5" max="25" step="1" value="10"><span id="s1_deltav">10</span></label>
+    <label>pocket tol ΔE <input type="range" id="s1_pocket" min="5" max="25" step="1" value="12"><span id="s1_pocketv">12</span></label>
+  </div>
+</details>
+
+<details class="adv">
+  <summary>Контур, внешняя обводка и светлые линии</summary>
+  <div class="controls sub">
+    <label>внешний контур L &lt; <input type="range" id="outerL" min="0.20" max="0.60" step="0.02" value="0.40"><span id="outerLv">0.40</span></label>
+    <label>внешняя полоса px <input type="range" id="outerW" min="0" max="12" step="0.5" value="6"><span id="outerWv">6</span></label>
+    <label>толщина линии ≤ px <input type="range" id="maxW" min="3" max="16" step="0.5" value="9"><span id="maxWv">9</span></label>
+    <label>мин. длина px <input type="range" id="lineMin" min="2" max="30" step="1" value="8"><span id="lineMinv">8</span></label>
+  </div>
+  <div class="controls sub">
+    <label><input type="checkbox" id="lightOn" checked> светлые линии</label>
+    <label>порог <input type="range" id="lightT" min="0.02" max="0.20" step="0.01" value="0.09"><span id="lightTv">0.09</span></label>
+    <label>ε линии <input type="range" id="epsL" min="0.3" max="2" step="0.1" value="0.8"><span id="epsLv">0.8</span></label>
+    <label>угол &gt; <input type="range" id="cornerL" min="20" max="120" step="5" value="55"><span id="cornerLv">55°</span></label>
+  </div>
+</details>
+
+<details class="adv">
+  <summary>Регионы (SOM / k-means: пасс 1 по кадру → пасс 2 по объекту с тем же K)</summary>
+  <div class="controls sub">
+    <label>метод
+      <select id="regMethod">
+        <option value="ring" selected>SOM кольцо</option>
+        <option value="grid">SOM сетка</option>
+        <option value="kmeans">k-means++</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="regKauto" checked> K авто</label>
+    <label>K <input type="range" id="regK" min="4" max="256" value="64" disabled><span id="regKv">авто</span></label>
+    <label>эпох <input type="range" id="regEpochs" min="4" max="40" value="20"><span id="regEpochsv">20</span></label>
+    <label>чистка AA <input type="range" id="regClean" min="0" max="3" step="1" value="1"><span id="regCleanv">1</span></label>
+  </div>
+  <div class="controls sub">
+    <label>minArea <input type="range" id="regMinArea" min="0" max="0.2" step="0.005" value="0.02"><span id="regMinAreav">0.020%</span></label>
+    <label>tol ΔE <input type="range" id="regTol" min="0" max="20" step="0.5" value="12"><span id="regTolv">12.0</span></label>
+    <label>sim ΔE <input type="range" id="regSim" min="0" max="10" step="0.5" value="2.5"><span id="regSimv">2.5</span></label>
+  </div>
+</details>
+
+<div class="controls sub">
+  <button id="dlLayers">Скачать SVG (слои)</button>
+  <button id="dlSvg">Скачать SVG (по классам)</button>
+  <button id="dlPng">Скачать PNG (наложение)</button>
+</div>
+
+<div class="status" id="status">Загрузите изображение.</div>
+
+<div class="panel">
+  <div><span class="label">Оригинал</span><canvas id="orig"></canvas></div>
+  <div><span class="label">Этап 1: фон (BG + POCKET) / OBJECT</span><canvas id="stage1"></canvas></div>
+  <div><span class="label">Силуэт (FG)</span><canvas id="matte"></canvas></div>
+
+  <div><span class="label">Valley (black-hat L)</span><canvas id="valley"></canvas></div>
+  <div><span class="label">Lineart маска (+ граф-контур)</span><canvas id="mask"></canvas></div>
+  <div><span class="label">Карта регионов (пасс 2, только объект)</span><canvas id="platesReg"></canvas></div>
+
+  <div><span class="label">Классы регионов этапа 2 (BG/SH/FG/DT)</span><canvas id="regionClasses"></canvas></div>
+  <div><span class="label">Скелет (оранж — тёмные, циан — светлые)</span><canvas id="skel"></canvas></div>
+  <div><span class="label">Векторные штрихи (по классам)</span><canvas id="vector"></canvas></div>
+
+  <div><span class="label">Слойный вектор (подложка + заливки)</span><canvas id="layersVec"></canvas></div>
+  <div><span class="label">Наложение на оригинал</span><canvas id="overlay"></canvas></div>
+</div>
+
+<div class="stats" id="stats"></div>
+<div class="palette-box"><span class="label" id="palTitle">Палитра</span><div class="palette" id="palette"></div></div>
+<div class="hint">
+  <b>Этап 1.</b> Фон определяется попиксельно: барьерный флуд от рамки по «фоновым» пикселям
+  (цвет из семейства seed-цвета фона + падающие тени того же семейства; вверх по светлоте — только
+  плавно, чтобы не запрыгнуть на белый объект). Сквозь тёмную обводку и контрастный край объекта флуд
+  не проходит, поэтому белый объект на почти белом фоне не теряется, даже если SOM-регион склеил его
+  с фоном. Тонкая AA-кайма не считается.
+  Замкнутые просветы фона, не касающиеся рамки, → POCKET (на панели того же цвета, что BG, — оба фон):
+  они берутся из классов регионов графа + valley и принимаются только если обведены тёмной обводкой,
+  не являются тонким бликом и не светлее/не сильно темнее фона; блики цвета фона на объекте остаются
+  OBJECT. Всё остальное → OBJECT; внутренние тени/детали заливаются белым. Контур = фон ↔ OBJECT.
+  <br>
+  <b>Этап 2.</b> Маска этапа 1 накладывается на изображение (фон прозрачный), и по оставшемуся объекту
+  с тем же K заново запускается SOM/регионы: палитра не тратится на фон и градиенты, больше цветов
+  остаётся деталям. По объекту считаются внутренние классы BG/SHADOW/FG/DETAIL, штрихи (valley + внешняя
+  полоса + светлые). Дедупликация contour против valley-скелета — 3 px.
+  <br>
+  <b>Слойный вектор.</b> Подложка цвета lineart (силуэт объекта) + цветовые слои поверх: внутри
+  селеев (областей между ink-барьером) SOM K=64, слияние соседей с ΔE ≤ 5 (градиенты/блики
+  схлопываются в одну заливку), абсорбция мелочи &lt; 40 px. Каждый слой — замкнутый упрощённый
+  полигон; большие слои рисуются ниже, мелкие детали выше; зазоры барьера показывают подложку
+  как контур. Кнопка «Скачать SVG (слои)» экспортирует подложку и заливки (без фона).
+</div>
+
+<div id="modal" class="modal hidden"><canvas id="modalCanvas"></canvas></div>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
