@@ -4,4 +4,5 @@ old/
 tempo/
 plan.md
 QA_IMAGES.md
+/rules.md
 git sdtgit init

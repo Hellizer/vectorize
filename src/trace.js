@@ -1,16 +1,27 @@
 import { FC, getVS } from './config.js';
-import { sdfField } from './geom.js';
 import { loopArea, PX, PY } from './cleanup.js';
 
 const MASK_PADDING = 2;
+const DIAGONAL_DISTANCE = Math.fround(Math.SQRT2);
+
+// В ячейке с переходом 0↔1 ближайший пиксель другого класса всегда
+// соседствует по стороне или диагонали. Значения совпадают с Float32 SDF.
+function boundaryDistance(mask, W, H, x, y) {
+  const i = y * W + x, bit = mask[i];
+  const hasSideNeighbor = (x > 0 && mask[i - 1] !== bit) || (x + 1 < W && mask[i + 1] !== bit) ||
+    (y > 0 && mask[i - W] !== bit) || (y + 1 < H && mask[i + W] !== bit);
+  const distance = hasSideNeighbor ? 1 : DIAGONAL_DISTANCE;
+  return bit ? distance : -distance;
+}
 
 // marching squares по полю → замкнутые субпиксельные полигоны [{x, y}]
 // точки адресуются ребром сетки: у каждого ребра ровно одно пересечение
-export function traceFieldLoops(field, W, H, level) {
+export function traceFieldLoops(field, W, H, level, binarySdf = false) {
+  const fieldLevel = binarySdf ? 0 : level;
   const lerp = (a, b) => {
     const d = b - a;
     if (Math.abs(d) < 1e-9) return 0.5;
-    let t = (level - a) / d;
+    let t = (fieldLevel - a) / d;
     return t < 0 ? 0 : t > 1 ? 1 : t;
   };
   const pts = new Map();
@@ -32,19 +43,26 @@ export function traceFieldLoops(field, W, H, level) {
 
   for (let y = 0; y < H - 1; y++) {
     for (let x = 0; x < W - 1; x++) {
-      const f00 = field[y * W + x];
-      const f10 = field[y * W + x + 1];
-      const f11 = field[(y + 1) * W + x + 1];
-      const f01 = field[(y + 1) * W + x];
+      let f00 = field[y * W + x];
+      let f10 = field[y * W + x + 1];
+      let f11 = field[(y + 1) * W + x + 1];
+      let f01 = field[(y + 1) * W + x];
       const idx = (f00 > level ? 1 : 0) | (f10 > level ? 2 : 0) |
                   (f11 > level ? 4 : 0) | (f01 > level ? 8 : 0);
       if (idx === 0 || idx === 15) continue;
+
+      if (binarySdf) {
+        f00 = boundaryDistance(field, W, H, x, y);
+        f10 = boundaryDistance(field, W, H, x + 1, y);
+        f11 = boundaryDistance(field, W, H, x + 1, y + 1);
+        f01 = boundaryDistance(field, W, H, x, y + 1);
+      }
 
       const T = hPt(x, y, lerp(f00, f10));
       const B = hPt(x, y + 1, lerp(f01, f11));
       const L = vPt(x, y, lerp(f00, f01));
       const R = vPt(x + 1, y, lerp(f10, f11));
-      const centerIn = (f00 + f10 + f11 + f01) * 0.25 > level;
+      const centerIn = (f00 + f10 + f11 + f01) * 0.25 > fieldLevel;
 
       switch (idx) {
         case 1:  add(T.key, L.key); break;
@@ -132,7 +150,7 @@ export function traceSmoothLoops(mask, W, H, opts = {}) {
   const eps     = opts.eps ?? FC.underlayEps;
   const minArea = opts.minArea ?? 4;
 
-  const S = getVS();
+  const S = opts.scale ?? getVS();
 
   const pw = W * S, ph = H * S;
   const PW = pw + 2 * MASK_PADDING, PH = ph + 2 * MASK_PADDING;
@@ -157,10 +175,8 @@ export function traceSmoothLoops(mask, W, H, opts = {}) {
     }
   }
 
-  // 2) SDF по замкнутой маске — никаких нулевых листов в поле
-  const field = sdfField(m2, PW, PH);
-
-  return traceFieldLoops(field, PW, PH, 0)
+  // 2) Значения SDF нужны только вокруг пересечений изолинии с сеткой.
+  return traceFieldLoops(m2, PW, PH, 0.5, true)
     .filter(loop => Math.abs(loopArea(loop)) >= minArea * S * S)
     .map(loop => rdpClosed(toSvgLoop(loop, S), eps));
 }

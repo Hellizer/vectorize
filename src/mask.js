@@ -320,15 +320,16 @@ export function buildStage1Mask({ reg, graph, valleyMask, W, H, bgSeeds, bgLab, 
   if (lab && L && data) {
     // Проходимость: семейство seed-цвета (fam) ИЛИ пиксель региона, признанного BG на шаге 3
     // (regBg: светлые/затенённые участки фона, выбивающиеся из семейства по ΔE/светлоте).
-    // light = светлый пиксель внутри BG-региона, близкий к seed (ΔE <= bgLightDE) и чуть светлее
-    // seed+step: только для него снимается ограничение подъёма по светлоте, чтобы фон-«мостик»
-    // (00872 r281) перешагнул порог seed+0.012. Остальные цели идут с обычным bgStepUp.
+    // Ограничение подъёма по светлоте можно снять для светлого фона из BG-региона
+    // и для пикселей, почти совпадающих с цветом фона по всем каналам Oklab.
+    // Второе условие позволяет выйти из тени прямо в такой просвет.
     const pass = new Uint8Array(N);
     const famPx = new Uint8Array(N);
     const regBgPx = new Uint8Array(N);
-    const lightPx = new Uint8Array(N);
+    const allowRisePx = new Uint8Array(N);
     const cap2 = bgFamilyDE * bgFamilyDE / 10000;
     const lightDE2 = bgLightDE * bgLightDE / 10000;
+    const seedMatchDE2 = bgStepUp * bgStepUp;
     for (let i = 0; i < N; i++) {
       if (data[i * 4 + 3] < 128) continue;
       const c = comp[i];
@@ -349,7 +350,9 @@ export function buildStage1Mask({ reg, graph, valleyMask, W, H, bgSeeds, bgLab, 
       if (isRegBg) regBgPx[i] = 1;
       if (fam) famPx[i] = 1;
       if (fam || isRegBg) pass[i] = 1;
-      if (isRegBg && fam && bd <= lightDE2 && Lp > best.L + bgStepUp) lightPx[i] = 1;
+      if (isRegBg && fam && bd <= lightDE2 && (Lp > best.L + bgStepUp || bd <= seedMatchDE2)) {
+        allowRisePx[i] = 1;
+      }
     }
     const stack = new Int32Array(N);
     let sp = 0;
@@ -366,8 +369,8 @@ export function buildStage1Mask({ reg, graph, valleyMask, W, H, bgSeeds, bgLab, 
         if (cj < 0 || plateLabel[cj] !== S1.BG) return;
       }
       // вверх по светлоте — только плавно (градиенты фона), чтобы не запрыгнуть на белый объект;
-      // исключение — light-пиксели BG-регионов в пределах bgLightDE от seed
-      if (!lightPx[j] && L[j] > L[i] + bgStepUp) return;
+      // исключение — подтверждённые пиксели BG-регионов, близкие к цвету фона.
+      if (!allowRisePx[j] && L[j] > L[i] + bgStepUp) return;
       bgReach[j] = 1; stack[sp++] = j;
     };
     while (sp > 0) {
@@ -380,6 +383,24 @@ export function buildStage1Mask({ reg, graph, valleyMask, W, H, bgSeeds, bgLab, 
   } else {
     // fallback без lab/L/data — старое регионовое поведение
     for (let i = 0; i < N; i++) { const c = comp[i]; if (c >= 0 && plateLabel[c] === S1.BG) bgReach[i] = 1; }
+  }
+
+  // Тёмная тень у пола может перекрыть путь к светлому просвету. Возвращаем
+  // только целиком пропущенные BG-регионы, почти полностью подтверждённые bg0.
+  // Они не становятся источниками нового обхода через соседние области.
+  if (bg0Pix) {
+    const recoverBg = new Uint8Array(R);
+    for (let r = 0; r < R; r++) {
+      if (plateLabel[r] === S1.BG && bg0Pix[r] >= 0.9 * area[r]) recoverBg[r] = 1;
+    }
+    for (let i = 0; i < N; i++) {
+      const r = comp[i];
+      if (r >= 0 && bgReach[i]) recoverBg[r] = 0;
+    }
+    for (let i = 0; i < N; i++) {
+      const r = comp[i];
+      if (r >= 0 && recoverBg[r] && bg0[i]) bgReach[i] = 1;
+    }
   }
 
   // маски

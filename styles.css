@@ -1,27 +1,32 @@
 * { box-sizing: border-box; }
 
-body { font-family: system-ui, -apple-system, sans-serif; background: #141414; color: #e8e8e8; margin: 16px; font-size: 14px; }
-h2 { margin: 0 0 3px; font-size: 22px; }
-.sub { color: #8a8a8a; font-size: 13px; margin-bottom: 10px; }
+:root { color-scheme: dark; accent-color: #8fdac8; }
+body { font-family: system-ui, -apple-system, sans-serif; background: #141818; color: #e8eeee; margin: clamp(12px, 2vw, 28px); font-size: 14px; }
+.app-header { margin-bottom: 16px; }
+.app-header h1 { margin: 0; font-size: clamp(24px, 3vw, 36px); letter-spacing: -.035em; }
+.app-header p { margin: 3px 0 0; color: #adb9b7; }
+.sub { color: #b2bdbb; font-size: 13px; margin-bottom: 10px; }
 
 .controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
 .controls.sub { margin-top: 4px; padding-top: 8px; border-top: 1px solid #262626; }
 .controls label { display: flex; gap: 6px; align-items: center; font-size: 13px; white-space: nowrap; }
-.controls .gap, .gap { flex: 1 1 8px; }
+.workspace-controls { padding: 12px; background: #202827; border: 1px solid #34413f; border-radius: 9px; }
+.workspace-controls input[type=file] { max-width: 100%; }
 
 input[type=range] { width: 125px; }
 select { background: #2a2a2a; color: #e8e8e8; border: 1px solid #444; border-radius: 5px; padding: 4px 7px; font-size: 13px; }
 button, input[type=file] { background: #2a2a2a; color: #e8e8e8; border: 1px solid #444; padding: 5px 10px; border-radius: 5px; cursor: pointer; font-size: 13px; }
 button:hover { background: #333; }
+.primary { background: #9ee4d2; color: #122a24; border-color: #9ee4d2; font-weight: 650; }
+.primary:hover { background: #bef2e4; }
 button:disabled { opacity: .5; cursor: wait; }
 span[id] { color: #9fd; min-width: 32px; display: inline-block; }
 
-.status { font-size: 13px; color: #9c9; margin: 8px 0 10px; min-height: 18px; }
+.result-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; margin: 8px 0; }
+.status { font-size: 13px; color: #a7dfca; min-height: 18px; }
 
 .panel {
   display: grid;
-  /* 6 колонок: 11 превью ложатся ровно в 2 ряда (6 + 5).
-     При сужении окна колонок становится меньше — см. медиазапросы ниже. */
   grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 10px;
   align-items: start;
@@ -31,6 +36,9 @@ span[id] { color: #9fd; min-width: 32px; display: inline-block; }
 @media (max-width: 1100px) { .panel { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 760px)  { .panel { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 480px)  { .panel { grid-template-columns: 1fr; } }
+.result-previews { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 1320px; margin-inline: auto; }
+@media (max-width: 660px) { .result-previews { grid-template-columns: 1fr; } }
+.debug-previews .panel { margin-top: 12px; }
 
 .panel > div { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 4px; min-width: 0; }
 
@@ -53,14 +61,27 @@ canvas {
   border: 1px solid #2a2a2a; background: #1b1b1b; cursor: zoom-in;
 }
 
-.stats { margin-top: 10px; font-size: 13px; color: #bbb; line-height: 1.55; background: #1a1a1a; border: 1px solid #262626; border-radius: 6px; padding: 8px 10px; }
-.stats b { color: #eee; }
+.underlay-controls { justify-content: center; gap: 6px 12px; margin: 0; cursor: default; }
+.underlay-controls input[type=range] { width: clamp(68px, 8vw, 125px); }
+.underlay-controls output { min-width: 4ch; color: #9fd; }
 
-.hint { color: #888; font-size: 13px; margin-top: 8px; max-width: 1000px; line-height: 1.5; }
+.stats { margin-top: 14px; font-size: 13px; line-height: 1.5; background: #1c2322; border: 1px solid #34413f; border-radius: 9px; padding: 12px; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 0 0 12px; }
+.stat-grid > div { background: #242d2b; border-radius: 6px; padding: 8px 10px; }
+.stat-grid dt, .stat-timings dt { color: #b2bdbb; }
+.stat-grid dd { margin: 2px 0 0; font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.stat-timings { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0 0 10px; }
+.stat-timings > div { display: flex; gap: 6px; white-space: nowrap; }
+.stat-timings dd { margin: 0; font-variant-numeric: tabular-nums; }
+.stat-details { border-top: 1px solid #34413f; padding-top: 8px; }
+.stat-details summary { cursor: pointer; color: #a7dfca; }
+#statDiagnostics { margin-top: 6px; color: #b2bdbb; }
+#statDiagnostics p { margin: 4px 0; }
 
 details.adv { margin: 8px 0 6px; background: #1a1a1a; border: 1px solid #262626; border-radius: 6px; padding: 7px 10px; }
 details.adv > summary { cursor: pointer; font-size: 13px; color: #9fd; user-select: none; }
 details.adv[open] > summary { margin-bottom: 2px; }
+.setting-note { margin: 8px 0; color: #b2bdbb; font-size: 13px; }
 
 .palette-box { margin-top: 10px; background: #1a1a1a; border: 1px solid #262626; border-radius: 6px; padding: 8px 10px; }
 .palette-box .label { height: auto; white-space: normal; overflow: visible; text-overflow: unset; }
@@ -77,4 +98,26 @@ details.adv[open] > summary { margin-bottom: 2px; }
   border: 1px solid #444;
   background: repeating-conic-gradient(#1e1e1e 0% 25%, #2a2a2a 0% 50%) 50% / 20px 20px;
   cursor: default; image-rendering: auto;
+}
+.modal.with-underlay-controls { flex-direction: column; gap: 8px; padding: 8px; }
+.modal.with-underlay-controls #modalCanvas { max-height: calc(96dvh - 76px); }
+.underlay-controls .loupe-control { display: none; }
+.modal.with-underlay-controls .loupe-control { display: flex; }
+.modal.with-underlay-controls:has(#underlayLoupeEnabled:checked) #modalCanvas { cursor: crosshair; touch-action: none; }
+
+.underlay-loupe { position: fixed; pointer-events: none; }
+.underlay-loupe canvas {
+  box-sizing: content-box;
+  max-width: none; max-height: none;
+  border-color: #9fd;
+  box-shadow: 0 2px 12px #000b;
+}
+.underlay-loupe::after {
+  content: '';
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 10px; height: 10px;
+  transform: translate(-50%, -50%);
+  border: 1px solid white;
+  box-shadow: 0 0 0 1px black;
 }

@@ -11,6 +11,7 @@ import { oklabToRgb } from './color.js';
 import { rdpClosed, traceMaskLoops, traceSmoothLoops } from './trace.js';
 import { binaryDilate, loopArea, isNeedle, morphClose } from './cleanup.js';
 import { FC, getVS } from './config.js';
+import { maxFilter1D, minFilter1D } from './filters.js';
 
 const _sub  = (a, b) => ({ x: a.x - b.x, y: a.y - b.y });
 const _add  = (a, b) => ({ x: a.x + b.x, y: a.y + b.y });
@@ -35,15 +36,35 @@ function _cubic(p0, p1, p2, p3, t) {
   };
 }
 
-function _cubicDist(p, p0, p1, p2, p3) {
+function distanceToSamples(p, samples) {
   let best = Infinity;
-  for (let i = 0; i <= 24; i++) {
-    const c = _cubic(p0, p1, p2, p3, i / 24);
-    const dd = Math.hypot(p.x - c.x, p.y - c.y);
-    if (dd < best) best = dd;
+  for (const sample of samples) {
+    best = Math.min(best, Math.hypot(p.x - sample.x, p.y - sample.y));
   }
   return best;
 }
+
+function distanceToCurveSegments(p, samples) {
+  let best = Infinity;
+  for (let i = 1; i < samples.length; i++) {
+    best = Math.min(best, _chordDist(p, samples[i - 1], samples[i]));
+  }
+  return best;
+}
+
+const sampleFit = { distance: distanceToSamples };
+const contourFit = {
+  distance: distanceToCurveSegments,
+  cornerArm: 3,
+  lineContourEps: 0.8,
+  curveContourEps: 2.5
+};
+const smallFillFit = {
+  distance: distanceToCurveSegments,
+  lineContourEps: 0.35,
+  curveContourEps: 0.6
+};
+const fineDetailFit = { ...smallFillFit, cornerArm: 3 };
 
 // скользящее среднее по прогону; концы фиксируем, чтобы сегменты стыковались точно
 function _smoothRun(pts, w) {
@@ -77,8 +98,9 @@ function _smoothRunClosed(pts, w) {
 }
 
 // фитинг открытого прогона: emits ['L', p] или ['C', p1, p2, p3]
-// оценка ошибки — по сглаженной копии, сплит и выдача — по исходной
-function fitRun(pts, out) {
+// Для подложки дополнительно ограничиваем ошибку на исходных точках,
+// чтобы сглаживание не скрывало узкие выемки.
+function fitRun(pts, out, fit) {
   const n = pts.length;
   if (n < 2) return;
   if (n === 2) { out.push(['L', pts[1]]); return; }
@@ -86,6 +108,8 @@ function fitRun(pts, out) {
   const scale = getVS();
   const sp = _smoothRun(pts, Math.max(1, Math.round(FC.smoothSigma * 0.8 * scale)));
   const p0 = sp[0], p3 = sp[n - 1];
+  const lineContourWeight = FC.lineEps / (fit.lineContourEps ?? Infinity);
+  const curveContourWeight = FC.curveEps / (fit.curveContourEps ?? Infinity);
 
   let arc = 0;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -99,7 +123,8 @@ function fitRun(pts, out) {
   // 1) прямая
   let cMax = 0, cIdx = 1;
   for (let i = 1; i < n - 1; i++) {
-    const e = _chordDist(sp[i], p0, p3);
+    let e = _chordDist(sp[i], p0, p3);
+    if (fit.lineContourEps) e = Math.max(e, _chordDist(pts[i], p0, p3) * lineContourWeight);
     if (e > cMax) { cMax = e; cIdx = i; }
   }
   if (cMax <= FC.lineEps) { out.push(['L', p3]); return; }
@@ -123,10 +148,18 @@ function fitRun(pts, out) {
     const q2 = _add(p3, _mul(tr, h * k));
     if (q1.x < bL || q1.x > bR || q1.y < bT || q1.y > bB) continue;
     if (q2.x < bL || q2.x > bR || q2.y < bT || q2.y > bB) continue;
+    const samples = [];
+    for (let i = 0; i <= 24; i++) samples.push(_cubic(p0, q1, q2, p3, i / 24));
     let e = 0, ki = cIdx;
     for (let i = 1; i < n - 1; i++) {
-      const d = _cubicDist(sp[i], p0, q1, q2, p3);
+      let d = fit.distance(sp[i], samples);
+      if (fit.curveContourEps) {
+        const originalDistance = sp[i] === pts[i] ? d : fit.distance(pts[i], samples);
+        d = Math.max(d, originalDistance * curveContourWeight);
+      }
       if (d > e) { e = d; ki = i; }
+      // Ошибка может только расти. При равенстве остаётся предыдущий кубик.
+      if (e >= bestE) break;
     }
     if (e < bestE) { bestE = e; bestP1 = q1; bestP2 = q2; bestKIdx = ki; }
   }
@@ -134,18 +167,18 @@ function fitRun(pts, out) {
 
   // 3) сплит в худшей точке
   const splitI = Math.max(1, Math.min(n - 2, bestP1 ? bestKIdx : cIdx));
-  fitRun(pts.slice(0, splitI + 1), out);
-  fitRun(pts.slice(splitI), out);
+  fitRun(pts.slice(0, splitI + 1), out, fit);
+  fitRun(pts.slice(splitI), out, fit);
 }
 
-function polyToCurve(loop) {
+function polyToCurve(loop, fit) {
   const n = loop.length - 1;
   if (n < 3) return '';
   const pts = loop.slice(0, n);
 
   const wrap = (j) => ((j % n) + n) % n;
-  const arm = Math.min(Math.floor(n / 3), Math.max(3, Math.round(FC.smoothSigma * 2.5 * getVS())));
-  const spts = _smoothRunClosed(pts, arm - 1);
+  const arm = Math.min(Math.floor(n / 3), fit.cornerArm ?? Math.max(3, Math.round(FC.smoothSigma * 2.5 * getVS())));
+  const spts = fit.cornerArm ? pts : _smoothRunClosed(pts, arm - 1);
 
   // поворот контура: 0 — прямая, 90 — прямой угол, 180 — шпилька
   const angs = new Float32Array(n);
@@ -180,7 +213,7 @@ function polyToCurve(loop) {
   let d = '';
   const emit = (arr) => {
     const segs = [];
-    fitRun(arr, segs);
+    fitRun(arr, segs, fit);
     for (const s of segs) {
       if (s[0] === 'L') d += 'L' + fx(s[1]) + ' ' + fy(s[1]);
       else d += 'C' + fx(s[1]) + ' ' + fy(s[1]) + ' ' + fx(s[2]) + ' ' + fy(s[2]) + ' ' + fx(s[3]) + ' ' + fy(s[3]);
@@ -215,12 +248,106 @@ function largestLoop(loops) {
   return best;
 }
 
+// Усредняем только близкие цвета в пределах одного селея. Контрастные края
+// сохраняются, а мелкие вариации однотонной заливки не расходуют палитру.
+function smoothFillColors(data, lab, W, H, celMask, celComp) {
+  const smoothData = new Uint8ClampedArray(data);
+  const smoothLab = new Float32Array(lab);
+  const radius = 2;
+  const maxDE2 = 0.04 ** 2;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (!celMask[i]) continue;
+      const p = i * 3;
+      let n = 0, red = 0, green = 0, blue = 0, lightness = 0, a = 0, b = 0;
+      for (let yy = Math.max(0, y - radius); yy <= Math.min(H - 1, y + radius); yy++) {
+        for (let xx = Math.max(0, x - radius); xx <= Math.min(W - 1, x + radius); xx++) {
+          const j = yy * W + xx;
+          if (celComp[j] !== celComp[i]) continue;
+          const q = j * 3;
+          const dL = lab[q] - lab[p], dA = lab[q + 1] - lab[p + 1], dB = lab[q + 2] - lab[p + 2];
+          if (dL * dL + dA * dA + dB * dB > maxDE2) continue;
+          const o = j * 4;
+          n++;
+          red += data[o]; green += data[o + 1]; blue += data[o + 2];
+          lightness += lab[q]; a += lab[q + 1]; b += lab[q + 2];
+        }
+      }
+      const o = i * 4;
+      smoothData[o] = red / n; smoothData[o + 1] = green / n; smoothData[o + 2] = blue / n;
+      smoothLab[p] = lightness / n; smoothLab[p + 1] = a / n; smoothLab[p + 2] = b / n;
+    }
+  }
+  return { data: smoothData, lab: smoothLab };
+}
+
+// На исходной яркости тонкие линии заметны даже там, где заливка их поглотила.
+function traceFineDetails({ data, L, W, H, fg, outerBand, lightInk, rootAt, sL, area }, addLayer) {
+  const N = W * H;
+  const extrema = new Float32Array(N), envelope = new Float32Array(N);
+  const grow = lightInk ? minFilter1D : maxFilter1D;
+  const shrink = lightInk ? maxFilter1D : minFilter1D;
+  grow(L, extrema, W, H, 2);
+  shrink(extrema, envelope, W, H, 2);
+
+  const candidates = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    if (!fg[i] || outerBand?.[i]) continue;
+    const lineL = lightInk ? 1 - L[i] : L[i];
+    const contrast = lightInk ? L[i] - envelope[i] : envelope[i] - L[i];
+    if (lineL < 0.65 && contrast >= 0.10) candidates[i] = 1;
+  }
+
+  for (let start = 0; start < N; start++) {
+    if (!candidates[start]) continue;
+    const pixels = [start];
+    candidates[start] = 0;
+    let minX = W, minY = H, maxX = 0, maxY = 0, missing = 0;
+    for (let k = 0; k < pixels.length; k++) {
+      const i = pixels[k], x = i % W, y = Math.floor(i / W);
+      const r = rootAt[i];
+      if (r >= 0) {
+        const difference = sL[r] / area[r] - L[i];
+        if ((lightInk ? -difference : difference) >= 0.08) missing++;
+      }
+      minX = Math.min(minX, x); minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+      for (let yy = Math.max(0, y - 1); yy <= Math.min(H - 1, y + 1); yy++) {
+        for (let xx = Math.max(0, x - 1); xx <= Math.min(W - 1, x + 1); xx++) {
+          const j = yy * W + xx;
+          if (!candidates[j]) continue;
+          candidates[j] = 0;
+          pixels.push(j);
+        }
+      }
+    }
+
+    const count = pixels.length;
+    const span = Math.hypot(maxX - minX, maxY - minY);
+    // Убираем крап, широкие пятна и линии, уже переданные базовыми заливками.
+    if (count < 6 || count > 300 || span < 7 || count > 3.5 * span || missing < 0.3 * count) continue;
+    const x0 = Math.max(0, minX - 1), y0 = Math.max(0, minY - 1);
+    const bw = Math.min(W - 1, maxX + 1) - x0 + 1;
+    const bh = Math.min(H - 1, maxY + 1) - y0 + 1;
+    const mask = new Uint8Array(bw * bh), rgb = [0, 0, 0];
+    for (const i of pixels) {
+      mask[(Math.floor(i / W) - y0) * bw + i % W - x0] = 1;
+      for (let c = 0; c < 3; c++) rgb[c] += data[i * 4 + c];
+    }
+    const loops = FC.useSubpixel
+      ? traceSmoothLoops(mask, bw, bh, { minArea: 0.6, eps: 0.22, scale: Math.max(3, getVS()) })
+      : traceMaskLoops(mask, bw, bh).map(loop => rdpClosed(loop, 0.22));
+    addLayer(loops, x0, y0, count, rgb.map(v => Math.round(v / count)), fineDetailFit);
+  }
+}
+
 export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
   const {
     K = 64,
-    mergeDE = 5,
-    minArea = 40,
-    minCel = 20,
+    mergeDE = 4.5,
+    minArea = 18,
+    minCel = 7,
     simplifyEps = 2.0,
     underlayEps = 1.5,
     underlayMinArea = 12,
@@ -228,7 +355,7 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     inkDarkC = 0.08,
     lightInkL = 0.80,
     lightInkC = 0.07,
-    dilateR = 1
+    dilateR = 0
   } = opts;
   const celEps = FC.useSubpixel ? FC.celEps : simplifyEps;
   const underEps = FC.useSubpixel ? FC.underlayEps : underlayEps;
@@ -250,30 +377,24 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
   const objMeanL = objPx ? objL / objPx : 0;
   const rawMeanL = rawCnt ? rawLs / rawCnt : 0;
   const lightInk = rawCnt > 50 && rawMeanL > objMeanL + 0.10;
+  const lineRgb = rawCnt
+    ? [Math.round(rawR / rawCnt), Math.round(rawG / rawCnt), Math.round(rawB / rawCnt)]
+    : [0, 0, 0];
 
   const ink = new Uint8Array(N);
-  let inkR = 0, inkG = 0, inkB = 0, inkCnt = 0;
   for (let i = 0; i < N; i++) {
     if (!fg[i]) continue;
     const p = i * 3;
     const C = Math.hypot(lab[p + 1], lab[p + 2]);
-    let isInk = raw[i] ? 1 : 0;
+    // Valley реагирует и на края полутонов. Маску линий ограничиваем по яркости.
+    let isInk = raw[i] && (lightInk ? L[i] >= 0.70 : L[i] <= 0.42);
     if (lightInk) {
       if (L[i] > lightInkL && C < lightInkC) isInk = 1;
     } else {
       if (L[i] < inkDarkL && C < inkDarkC) isInk = 1;
     }
-    if (!isInk) continue;
-    ink[i] = 1;
-    if (raw[i]) {
-      const o = i * 4;
-      inkR += data[o]; inkG += data[o + 1]; inkB += data[o + 2]; inkCnt++;
-    }
+    if (isInk) ink[i] = 1;
   }
-  let lineRgb;
-  if (inkCnt > 0) lineRgb = [Math.round(inkR / inkCnt), Math.round(inkG / inkCnt), Math.round(inkB / inkCnt)];
-  else if (rawCnt > 0) lineRgb = [Math.round(rawR / rawCnt), Math.round(rawG / rawCnt), Math.round(rawB / rawCnt)];
-  else lineRgb = lightInk ? [245, 245, 245] : [0, 0, 0];
 
   const barrier = dilateR > 0 ? binaryDilate(ink, W, H, dilateR) : ink;
   for (let i = 0; i < N; i++) if (!fg[i]) barrier[i] = 0;
@@ -306,11 +427,12 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
   for (let c = 0; c < nCel; c++) if (celAreas[c] >= minCel) { celsUsed++; celPx += celAreas[c]; }
 
   // --- 3) квантование внутри селеев
+  const smooth = smoothFillColors(data, lab, W, H, celMask, celComp);
   const reg = buildRegions({
-    data, lab, W, H, mask: celMask,
+    ...smooth, W, H, mask: celMask,
     opts: { method: 'ring', kAuto: false, K: Math.max(2, K), epochs: 20, target: 1.6, minAreaPct: 0.0005, tol: 0, sim: 0, cleanIters: 1, seed: 1 }
   });
-  const R0 = reg.R, comp0 = reg.comp, area0 = reg.area, lm = reg.labMean;
+  const R0 = reg.R, comp0 = reg.comp, area0 = reg.area;
 
   // --- 4) рёбра RAG (только через не-ink границы)
   const emap = new Map();
@@ -344,9 +466,12 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
   const sL = new Float64Array(R0), sA = new Float64Array(R0), sB = new Float64Array(R0);
   for (let r = 0; r < R0; r++) {
     par[r] = r; area[r] = area0[r];
-    sL[r] = lm[r * 3] * area0[r];
-    sA[r] = lm[r * 3 + 1] * area0[r];
-    sB[r] = lm[r * 3 + 2] * area0[r];
+  }
+  for (let i = 0; i < N; i++) {
+    const r = comp0[i];
+    if (r < 0) continue;
+    const p = i * 3;
+    sL[r] += lab[p]; sA[r] += lab[p + 1]; sB[r] += lab[p + 2];
   }
   const find = x => { while (par[x] !== x) { par[x] = par[par[x]]; x = par[x]; } return x; };
   const de = (a, b) => {
@@ -434,68 +559,81 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
   }
   const layers = [];
   let ptsSum = 0, ptsMax = 0, le8 = 0, le16 = 0;
+  const addLayer = (loops, x0, y0, area, rgb, fit) => {
+    if (!loops.length) return;
+    const placed = loops.map(loop => loop.map(p => ({ x: p.x + x0, y: p.y + y0 })));
+    const d = placed.map(loop => polyToCurve(loop, fit)).join('');
+    if (!d) return;
+    const poly = largestLoop(placed);
+    layers.push({ area, rgb, poly, d });
+    ptsSum += placed.reduce((sum, loop) => sum + loop.length, 0);
+    ptsMax = Math.max(ptsMax, poly.length);
+    if (poly.length <= 8) le8++;
+    if (poly.length <= 16) le16++;
+  };
   for (const [r, bb] of bbox) {
     const a = bb[4];
     if (a < minArea) continue;
+    // У небольших заливок точнее держим контур, сохраняя плавный поиск углов.
+    const smallFill = a <= 1600;
     const x0 = Math.max(0, bb[0] - 1), y0 = Math.max(0, bb[1] - 1);
     const x1 = Math.min(W - 1, bb[2] + 1), y1 = Math.min(H - 1, bb[3] + 1);
     const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
     const m = new Uint8Array(bw * bh);
     for (let y = y0; y <= y1; y++) {
       const row = y * W;
-      for (let x = x0; x <= x1; x++) if (rootAt[row + x] === r) m[(y - y0) * bw + (x - x0)] = 1;
+      for (let x = x0; x <= x1; x++) {
+        const i = row + x;
+        if (rootAt[i] < 0) continue;
+        // Перекрытие на стыках заливок закрывает шов при сглаживании SVG.
+        if (rootAt[i] === r || (x > 0 && rootAt[i - 1] === r) ||
+            (x + 1 < W && rootAt[i + 1] === r) || (y > 0 && rootAt[i - W] === r) ||
+            (y + 1 < H && rootAt[i + W] === r)) m[(y - y0) * bw + (x - x0)] = 1;
+      }
     }
     let loops;
     if (FC.useSubpixel) {
-      loops = traceSmoothLoops(m, bw, bh, { eps: celEps, minArea: 4 })
+      loops = traceSmoothLoops(m, bw, bh, { eps: smallFill ? Math.min(celEps, 0.22) : celEps, minArea: 4 })
         .filter(l => !isNeedle(l));
     } else {
       loops = traceMaskLoops(m, bw, bh).map(l => rdpClosed(l, celEps));
     }
-    if (!loops.length) continue;
-    loops = loops.map(loop => loop.map(p => ({ x: p.x + x0, y: p.y + y0 })));
-    const d = loops.map(polyToCurve).join('');
-    if (!d) continue;
-    const poly = largestLoop(loops); // крупнейший контур — только для статистики
+    const fit = FC.useSubpixel ? (smallFill ? smallFillFit : contourFit) : sampleFit;
     const rgb = oklabToRgb(sL[r] / area[r], sA[r] / area[r], sB[r] / area[r]);
-    layers.push({
-      area: a,
-      rgb: [Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])],
-      poly,
-      d
-    });
-    const nPts = loops.reduce((s, l) => s + l.length, 0);
-    ptsSum += nPts;
-    if (poly.length > ptsMax) ptsMax = poly.length;
-    if (poly.length <= 8) le8++;
-    if (poly.length <= 16) le16++;
+    addLayer(loops, x0, y0, a, rgb.map(Math.round), fit);
   }
   layers.sort((p, q) => q.area - p.area);
+  traceFineDetails({ data, L, W, H, fg, outerBand: la.outerBand, lightInk, rootAt, sL, area }, addLayer);
   const layersCount = layers.length;
 
   // --- 7) подложка
+  // Морфологическое закрытие затягивает узкие щели перед субпиксельной трассировкой.
+  const underlayMask = FC.useSubpixel ? morphClose(fg, W, H, 1) : fg;
   let underLoopsArr;
   if (FC.useSubpixel) {
-    // морфологическое закрытие: щели в 1 px (штрихи lineart насквозь) затягиваются
     underLoopsArr = traceSmoothLoops(
-      morphClose(fg, W, H, 1),
+      underlayMask,
       W, H, { eps: underEps, minArea: underlayMinArea }
     ).filter(l => !isNeedle(l));
   } else {
-    underLoopsArr = traceMaskLoops(fg, W, H)
+    underLoopsArr = traceMaskLoops(underlayMask, W, H)
       .filter(l => Math.abs(loopArea(l)) >= underlayMinArea)
       .map(l => rdpClosed(l, underEps));
   }
-  const underlayD = underLoopsArr.map(polyToCurve).join('');
+  // Расстояние до отрезков между отсчётами не зависит от того, попала ли
+  // ближайшая точка кривой точно в один из отсчётов.
+  const fit = FC.useSubpixel ? contourFit : sampleFit;
+  const underlayD = underLoopsArr.map(loop => polyToCurve(loop, fit)).join('');
   const underLoops = underLoopsArr.length;
-  const underPts = underLoopsArr.reduce((s, l) => s + l.length, 0);
+  // В каждом замкнутом пути последний сегмент возвращается к первому узлу.
+  const underPts = underlayD.match(/[LC]/g)?.length ?? 0;
 
   const ms = Math.round(performance.now() - t0);
   return {
     W, H,
     lineRgb,
     lightInk,
-    underlay: { d: underlayD, loops: underLoops, pts: underPts },
+    underlay: { d: underlayD, loops: underLoops, pts: underPts, mask: underlayMask },
     layers,
     stats: {
       objPx, cels: nCel, celsUsed, celPx, barrierPx: objPx - celPx,

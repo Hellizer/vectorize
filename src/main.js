@@ -268,6 +268,45 @@ function drawLayerPanel(canvasId, vec) {
   }
 }
 
+function drawUnderlayOverlay() {
+  const last = state.last;
+  if (!last) return;
+  const { W, H, layersVec } = last;
+  const canvas = $('underlayOverlay');
+  if (canvas.width !== W) canvas.width = W;
+  if (canvas.height !== H) canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  const opacity = Number($('underlayOpacity').value);
+  $('underlayOpacityValue').value = `${opacity}%`;
+
+  if ($('underlaySource').value === 'mask') {
+    last.underlayMaskImage ??= makeMaskImage(W, H, layersVec.underlay.mask);
+    ctx.putImageData(last.underlayMaskImage, 0, 0);
+  } else {
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage($('orig'), 0, 0);
+  }
+
+  if (layersVec.underlay.d) {
+    last.underlayPath ??= new Path2D(layersVec.underlay.d);
+    ctx.save();
+    ctx.globalAlpha = opacity / 100;
+    ctx.fillStyle = '#22d3ee';
+    ctx.fill(last.underlayPath, 'evenodd');
+    ctx.globalAlpha = 1;
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = '#10242a';
+    ctx.lineWidth = 2.5;
+    ctx.stroke(last.underlayPath);
+    ctx.strokeStyle = '#5cf2ff';
+    ctx.lineWidth = 1;
+    ctx.stroke(last.underlayPath);
+    ctx.restore();
+  }
+
+  if (modalSource === canvas) copyToModal(canvas);
+}
+
 function drawSkelPanel(canvasId, W, H, fg, la) {
   const c = $(canvasId);
   c.width = W; c.height = H;
@@ -396,6 +435,8 @@ async function runPipeline() {
   const regMs = performance.now() - tReg;
   let regS2 = reg, regS2Ms = 0;
 
+  const tMask = performance.now();
+  let maskMs;
   let bg0 = new Uint8Array(N), bgInfo0 = null;
   if ($('removeBg').checked) {
     const res = computeBg(data, lab, W, H, {
@@ -466,6 +507,7 @@ async function runPipeline() {
     la = runExtract(fg, bg, bgAny1);
     fgCount = fgCount1;
     bgInfo = { ...(bgInfo0 || { eaten: 0, edgeShare: 1 }), bgFrac: 1 - fgCount1 / N, fromGraph: true, pockets: stage1.stats.pockets };
+    maskMs = performance.now() - tMask;
     putImage('stage1', W, H, renderStage1(W, H, reg, stage1));
 
     // ПРОХОД 2: SOM с тем же K по одному объекту (фон исключён из гистограммы).
@@ -481,6 +523,7 @@ async function runPipeline() {
     renderPalette(regS2.palette, true);
   } else {
     la = runExtract(fg0, bg0, bgAny0);
+    maskMs = performance.now() - tMask;
     putImage('platesReg', W, H, renderRegionMap(W, H, reg));
     renderPalette(reg.palette, false);
   }
@@ -513,8 +556,7 @@ async function runPipeline() {
 
   // слойная векторизация: подложка цвета lineart + цветовые слои (замкнутые полигоны)
   const layersVec = buildLayerVector({
-    data, lab, L, W, H, fg, la,
-    opts: { K: 64, mergeDE: 5, minArea: 40, minCel: 20, simplifyEps: 2.0, underlayEps: 1.5 }
+    data, lab, L, W, H, fg, la
   });
 
   // контур силуэта из этапа 1, с дедупликацией против valley-скелета
@@ -549,25 +591,43 @@ async function runPipeline() {
   drawOverlayPanel('overlay', W, H, origData, allDarkPaths, allClasses, lightPaths);
   drawLayerPanel('layersVec', layersVec);
 
-  const classPct = graph.classPix.map(v => (v / N * 100).toFixed(1) + '%');
-  const lc = graph.lineClassCounts;
-  const s1Text = stage1
-    ? `этап 1: OBJECT ${(stage1.stats.objectPx / N * 100).toFixed(1)}% · BG ${(stage1.stats.bgPx / N * 100).toFixed(1)}% · POCKET ${stage1.stats.pockets} (${stage1.stats.pocketPx} px) · contour ${stage1.stats.contourPx} px`
-    : 'этап 1 выключен (flood)';
-
-  const regTime = (regMs + regS2Ms) / 1000;
-  const passNote = stage1
-    ? ` · пасс 1 по кадру: ${reg.R} рег./${regMs.toFixed(0)} мс · пасс 2 по объекту: ${regS2Ms.toFixed(0)} мс`
-    : '';
-  $('stats').innerHTML =
-    `<b>${W}×${H}</b> · ${s1Text}<br>` +
-    `регионы: <b>${regS2.R}</b> · K=${regS2.palette.nodeCount} ${regS2.palette.topo.toUpperCase()} · слито ${regS2.merged} · ${regTime.toFixed(2)} с${passNote}<br>` +
-    `этап 2 (граф по объекту): BG ${classPct[0]} · SHADOW ${classPct[1]} · FG ${classPct[2]} · DETAIL ${classPct[3]} · рёбер ${graph.stats.edges} · ${(graphMs / 1000).toFixed(2)} с<br>` +
-    `штрихи: outer ${lc.outer} · contour <b>${contourPaths.length}</b> · internal ${lc.internal} · detail ${lc.detail} · noise ${lc.noise} · светлых ${lightPaths.length}<br>` +
-    `слои: <b>${layersVec.layers.length}</b> (K=64, ≤8 т.: ${layersVec.stats.le8}, ≤16 т.: ${layersVec.stats.le16}, avg ${layersVec.stats.ptsAvg}, max ${layersVec.stats.ptsMax}) · подложка ${layersVec.underlay.loops} конт. (${layersVec.underlay.pts} т., rgb ${layersVec.lineRgb.join(',')}) · ${(layersVec.stats.ms / 1000).toFixed(2)} с<br>` +
-    `время: ${((performance.now() - t0) / 1000).toFixed(2)} с`;
-
   state.last = { W, H, darkPaths: allDarkPaths, lineClasses: allClasses, lightPaths, lightColor, layersVec };
+  $('underlaySource').disabled = false;
+  $('underlayOpacity').disabled = false;
+  drawUnderlayOverlay();
+
+  const totalMs = performance.now() - t0;
+  const number = new Intl.NumberFormat('ru-RU');
+  const seconds = ms => `${(ms / 1000).toFixed(2).replace('.', ',')} с`;
+  const metrics = items => items.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join('');
+  // В каждом замкнутом контуре последний сегмент возвращается к первому узлу.
+  const fillNodes = layersVec.layers.reduce((n, layer) => n + (layer.d.match(/[LC]/g)?.length ?? 0), 0);
+  $('statSummary').innerHTML = metrics([
+    ['Размер обработки', `${W} × ${H}`],
+    ['Цветовые заливки', number.format(layersVec.layers.length)],
+    ['Узлы заливок в SVG', number.format(fillNodes)],
+    ['Узлы подложки в SVG', number.format(layersVec.underlay.pts)],
+    ['Общее время', seconds(totalMs)]
+  ]);
+  $('statTimings').innerHTML = metrics([
+    ['Анализ кадра', seconds(regMs)],
+    ['Маска и выделение линий', seconds(maskMs)],
+    ...(stage1 ? [['Анализ объекта', seconds(regS2Ms)]] : []),
+    ['Граф штрихов', seconds(graphMs)],
+    ['Сборка слоёв SVG', seconds(layersVec.stats.ms)]
+  ]);
+  const classPct = graph.classPix.map(v => `${(v / N * 100).toFixed(1)}%`);
+  const lc = graph.lineClassCounts;
+  const maskText = stage1
+    ? `Объект ${(stage1.stats.objectPx / N * 100).toFixed(1)}% · фон ${(stage1.stats.bgPx / N * 100).toFixed(1)}% · просветы ${stage1.stats.pockets} (${number.format(stage1.stats.pocketPx)} px) · граница ${number.format(stage1.stats.contourPx)} px`
+    : 'Уточнение маски выключено';
+  $('statDiagnostics').innerHTML =
+    `<p>${maskText}</p>` +
+    `<p>Кадр: K = ${reg.palette.nodeCount}, регионов ${number.format(reg.R)}${stage1 ? ` · объект: K = ${regS2.palette.nodeCount}, регионов ${number.format(regS2.R)}` : ''} · слито ${number.format(regS2.merged)}</p>` +
+    `<p>Классы регионов: BG ${classPct[0]} · SHADOW ${classPct[1]} · FG ${classPct[2]} · DETAIL ${classPct[3]}</p>` +
+    `<p>Штрихи: внешние ${lc.outer} · контур ${contourPaths.length} · внутренние ${lc.internal} · детали ${lc.detail} · шум ${lc.noise} · светлые ${lightPaths.length}</p>` +
+    `<p>Подложка: контуров ${layersVec.underlay.loops} · RGB ${layersVec.lineRgb.join(', ')}</p>`;
+  $('stats').hidden = false;
   setStatus('Готово.');
 }
 
@@ -611,20 +671,102 @@ $('dlPng').addEventListener('click', () => {
 });
 
 const modal = $('modal'), modalCanvas = $('modalCanvas');
+const underlayOverlay = $('underlayOverlay'), underlayControls = $('underlayControls');
+const loupe = $('underlayLoupe'), loupeCanvas = $('underlayLoupeCanvas');
+const loupeEnabled = $('underlayLoupeEnabled');
+let modalSource = null;
+let loupePoint = null;
+
+function drawLoupe() {
+  loupe.hidden = true;
+  if (modalSource !== underlayOverlay || !loupeEnabled.checked || !loupePoint) return;
+
+  const { x, y } = loupePoint;
+  const rect = modalCanvas.getBoundingClientRect();
+  const width = modalCanvas.clientWidth, height = modalCanvas.clientHeight;
+  const relX = x - rect.left - modalCanvas.clientLeft;
+  const relY = y - rect.top - modalCanvas.clientTop;
+  if (relX < 0 || relY < 0 || relX >= width || relY >= height) return;
+
+  const sampleX = relX * modalCanvas.width / width;
+  const sampleY = relY * modalCanvas.height / height;
+  const sampleWidth = loupeCanvas.width / 4;
+  const sampleHeight = loupeCanvas.height / 4;
+  const ctx = loupeCanvas.getContext('2d');
+  ctx.clearRect(0, 0, loupeCanvas.width, loupeCanvas.height);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(modalCanvas, sampleX - sampleWidth / 2, sampleY - sampleHeight / 2,
+    sampleWidth, sampleHeight, 0, 0, loupeCanvas.width, loupeCanvas.height);
+
+  const gap = 16;
+  const { clientWidth, clientHeight } = document.documentElement;
+  const loupeWidth = loupeCanvas.width + 2, loupeHeight = loupeCanvas.height + 2;
+  const left = x + gap + loupeWidth <= clientWidth ? x + gap : x - gap - loupeWidth;
+  const top = y + gap + loupeHeight <= clientHeight ? y + gap : y - gap - loupeHeight;
+  loupe.style.left = `${Math.max(0, left)}px`;
+  loupe.style.top = `${Math.max(0, top)}px`;
+  loupe.hidden = false;
+}
+
+function moveLoupe(e) {
+  loupePoint = { x: e.clientX, y: e.clientY };
+  drawLoupe();
+}
+
+function hideLoupe() {
+  loupePoint = null;
+  loupe.hidden = true;
+}
+
+function copyToModal(src) {
+  if (modalCanvas.width !== src.width) modalCanvas.width = src.width;
+  if (modalCanvas.height !== src.height) modalCanvas.height = src.height;
+  const ctx = modalCanvas.getContext('2d');
+  ctx.clearRect(0, 0, src.width, src.height);
+  ctx.drawImage(src, 0, 0);
+  drawLoupe();
+}
+
 function openModal(src) {
   if (!src || !src.width) return;
-  modalCanvas.width = src.width; modalCanvas.height = src.height;
-  const ctx = modalCanvas.getContext('2d');
-  ctx.clearRect(0, 0, modalCanvas.width, modalCanvas.height);
-  ctx.drawImage(src, 0, 0);
+  if (src === underlayOverlay && !state.last) return;
+  modalSource = src;
+  copyToModal(src);
   modal.classList.remove('hidden');
   document.body.style.overflow = 'hidden';
+  if (src === underlayOverlay) {
+    modal.classList.add('with-underlay-controls');
+    modal.append(underlayControls);
+    $('underlaySource').focus();
+  }
 }
-function closeModal() { modal.classList.add('hidden'); document.body.style.overflow = ''; }
+
+function closeModal() {
+  modal.classList.add('hidden');
+  hideLoupe();
+  document.body.style.overflow = '';
+  if (modalSource === underlayOverlay) {
+    modal.classList.remove('with-underlay-controls');
+    $('underlayPanel').append(underlayControls);
+    underlayOverlay.focus();
+  }
+  modalSource = null;
+}
+
+$('underlayOpacity').addEventListener('input', drawUnderlayOverlay);
+$('underlaySource').addEventListener('change', drawUnderlayOverlay);
+loupeEnabled.addEventListener('change', drawLoupe);
+modalCanvas.addEventListener('pointermove', moveLoupe);
+modalCanvas.addEventListener('pointerdown', moveLoupe);
+modalCanvas.addEventListener('pointerleave', hideLoupe);
+modalCanvas.addEventListener('pointercancel', hideLoupe);
+underlayOverlay.addEventListener('keydown', e => {
+  if (e.key === 'Enter') openModal(underlayOverlay);
+});
 document.querySelectorAll('.panel canvas').forEach(c => {
   c.addEventListener('click', e => { e.stopPropagation(); openModal(c); });
 });
-modal.addEventListener('click', e => { if (e.target !== modalCanvas) closeModal(); });
+modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
 window.addEventListener('keydown', e => { if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeModal(); });
 
 syncLabels();
