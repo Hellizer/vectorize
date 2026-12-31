@@ -2,7 +2,7 @@
 
 :root { color-scheme: dark; accent-color: #8fdac8; }
 body { font-family: system-ui, -apple-system, sans-serif; background: #141818; color: #e8eeee; margin: clamp(12px, 2vw, 28px); font-size: 14px; }
-.app-header { margin-bottom: 16px; }
+.app-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
 .app-header h1 { margin: 0; font-size: clamp(24px, 3vw, 36px); letter-spacing: -.035em; }
 .app-header p { margin: 3px 0 0; color: #adb9b7; }
 .sub { color: #b2bdbb; font-size: 13px; margin-bottom: 10px; }

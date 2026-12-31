@@ -508,7 +508,7 @@ function mergeRegions(comp, R, area, sumL, sumA, sumB, adj, minArea, tol, speckM
 
 // mask (необязательно): Uint8Array по пикселям; если задан, в кластеризацию и регионы
 // попадают только пиксели с mask[i] != 0 (второй проход SOM по объекту после этапа 1).
-export function buildRegions({ data, lab, W, H, mask, opts = {} }) {
+export function buildRegions({ data, lab, W, H, mask, trainMask, opts = {} }) {
   const {
     method = 'ring',
     kAuto = true,
@@ -525,10 +525,12 @@ export function buildRegions({ data, lab, W, H, mask, opts = {} }) {
 
   const counts = new Uint32Array(NBINS);
   const sL = new Float64Array(NBINS), sA = new Float64Array(NBINS), sB = new Float64Array(NBINS);
+  const tmask = trainMask || mask;
   let covered = 0;
   for (let i = 0; i < N; i++) {
     const o = i * 4;
     if (data[o + 3] < 128) continue;
+    if (tmask && !tmask[i]) continue;
     if (mask && !mask[i]) continue;
     covered++;
     const r = data[o], g = data[o + 1], b = data[o + 2];

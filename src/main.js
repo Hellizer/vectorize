@@ -6,13 +6,17 @@ import { binaryDilate } from './cleanup.js';
 import { buildRegions } from './regions.js';
 import { buildGraph } from './graph.js';
 import { buildStage1Mask, S1 } from './mask.js';
-import { buildLayerVector, makeLayerSvg } from './layers.js';
+import { buildLayerVector, makeLayerSvg } from './layers.js?v=4';
+import { initialLanguage, language, setLanguage, t } from './i18n.js';
 
 const $ = id => document.getElementById(id);
-const state = { img: null, fileName: 'image', last: null };
+const state = { img: null, fileName: 'image', last: null, status: 'idle', palette: null, metrics: null };
 let runTimer = null;
 
-function setStatus(t) { $('status').textContent = t; }
+function setStatus(key) {
+  state.status = key;
+  $('status').textContent = t(key);
+}
 function paint() { return new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); }
 
 function syncLabels() {
@@ -38,10 +42,28 @@ function syncLabels() {
   $('s1_pocketv').textContent = (+$('s1_pocket').value).toFixed(0);
   const auto = $('regKauto').checked;
   $('regK').disabled = auto;
-  $('regKv').textContent = auto ? 'авто' : $('regK').value;
+  $('regKv').textContent = auto ? t('auto') : $('regK').value;
+  $('blendMaxv').textContent = $('blendMax').value;
+  const snap = +$('snapTol').value;
+  $('snapTolv').textContent = snap === 0 ? t('off') : snap.toFixed(1);
 }
 
 function scheduleRun() { clearTimeout(runTimer); runTimer = setTimeout(() => runPipeline(), 150); }
+
+// Режим кадра: «Полный кадр» — вся картинка идёт в векторизацию (фон не вырезается),
+// три галочки удаления фона снимаются и блокируются. При возврате к «С удалением фона»
+// галочки включаются обратно (их можно снова снять вручную).
+const BG_CB_IDS = ['removeBg', 'shadowFlood', 'useGraphSil'];
+function applyFrameMode() {
+  const full = $('frameMode').value === 'full';
+  for (const id of BG_CB_IDS) {
+    const el = $(id);
+    el.disabled = full;
+    el.checked = !full;
+  }
+  $('blendMax').disabled = !full;
+  $('snapTol').disabled = !full;
+}
 
 function putImage(id, W, H, imgData) {
   const c = $(id); c.width = W; c.height = H; c.getContext('2d').putImageData(imgData, 0, 0);
@@ -190,7 +212,15 @@ function renderPalette(pal, objectOnly) {
     sw.title = `#${c} · ${Math.round(pal.palArea[c])} px`;
     box.appendChild(sw);
   }
-  $('palTitle').textContent = `ПАЛИТРА${objectOnly ? ' (по объекту)' : ''} · K=${pal.nodeCount} · ${pal.topo.toUpperCase()}`;
+  state.palette = { objectOnly, count: pal.nodeCount, topology: pal.topo };
+  renderPaletteTitle();
+}
+
+function renderPaletteTitle() {
+  const palette = state.palette;
+  $('palTitle').textContent = palette
+    ? `${t(palette.objectOnly ? 'subjectPalette' : 'palette')} · K=${palette.count} · ${palette.topology.toUpperCase()}`
+    : t('palette');
 }
 
 const LINE_CLASS_COLORS = {
@@ -389,7 +419,7 @@ function loadFile(file) {
 
 async function runPipeline() {
   if (!state.img) return;
-  setStatus('Считаю…');
+  setStatus('processing');
   await paint();
   const t0 = performance.now();
 
@@ -555,8 +585,16 @@ async function runPipeline() {
   const graphMs = performance.now() - tGraph;
 
   // слойная векторизация: подложка цвета lineart + цветовые слои (замкнутые полигоны)
+  // В полнокадровом режиме дополнительно абсорбируем AA-кайму и переходные полосы у контуров.
   const layersVec = buildLayerVector({
-    data, lab, L, W, H, fg, la
+    data, lab, L, W, H, fg, la,
+    opts: $('frameMode').value === 'full'
+      ? {
+          blendMaxArea: parseInt($('blendMax').value, 10) || 400,
+          snapTol: +$('snapTol').value || 0,
+          snapMinLen: 18
+        }
+      : {}
   });
 
   // контур силуэта из этапа 1, с дедупликацией против valley-скелета
@@ -596,46 +634,66 @@ async function runPipeline() {
   $('underlayOpacity').disabled = false;
   drawUnderlayOverlay();
 
-  const totalMs = performance.now() - t0;
-  const number = new Intl.NumberFormat('ru-RU');
-  const seconds = ms => `${(ms / 1000).toFixed(2).replace('.', ',')} с`;
-  const metrics = items => items.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join('');
   // В каждом замкнутом контуре последний сегмент возвращается к первому узлу.
   const fillNodes = layersVec.layers.reduce((n, layer) => n + (layer.d.match(/[LC]/g)?.length ?? 0), 0);
+  state.metrics = {
+    W, H, fillNodes, fills: layersVec.layers.length, underlayNodes: layersVec.underlay.pts,
+    totalMs: performance.now() - t0, regMs, maskMs, regS2Ms, graphMs, layerMs: layersVec.stats.ms,
+    mask: stage1?.stats, frameK: reg.palette.nodeCount, frameRegions: reg.R,
+    subjectK: regS2.palette.nodeCount, subjectRegions: regS2.R, merged: regS2.merged,
+    classPix: graph.classPix, lineCounts: graph.lineClassCounts,
+    contours: contourPaths.length, lightLines: lightPaths.length,
+    underlayLoops: layersVec.underlay.loops, rgb: layersVec.lineRgb
+  };
+  renderMetrics();
+  setStatus('ready');
+}
+
+function renderMetrics() {
+  const m = state.metrics;
+  if (!m) return;
+  const locale = language === 'ru' ? 'ru-RU' : 'en-US';
+  const { format: number } = new Intl.NumberFormat(locale);
+  const decimal = digits => new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  const time = decimal(2);
+  const percent = decimal(1);
+  const seconds = ms => `${time.format(ms / 1000)} ${t('seconds')}`;
+  const percentage = px => `${percent.format(px / (m.W * m.H) * 100)}%`;
+  const metrics = items => items.map(([key, value]) => `<div><dt>${t(key)}</dt><dd>${value}</dd></div>`).join('');
   $('statSummary').innerHTML = metrics([
-    ['Размер обработки', `${W} × ${H}`],
-    ['Цветовые заливки', number.format(layersVec.layers.length)],
-    ['Узлы заливок в SVG', number.format(fillNodes)],
-    ['Узлы подложки в SVG', number.format(layersVec.underlay.pts)],
-    ['Общее время', seconds(totalMs)]
+    ['size', `${m.W} × ${m.H}`],
+    ['fills', number(m.fills)],
+    ['fillNodes', number(m.fillNodes)],
+    ['underlayNodes', number(m.underlayNodes)],
+    ['totalTime', seconds(m.totalMs)]
   ]);
   $('statTimings').innerHTML = metrics([
-    ['Анализ кадра', seconds(regMs)],
-    ['Маска и выделение линий', seconds(maskMs)],
-    ...(stage1 ? [['Анализ объекта', seconds(regS2Ms)]] : []),
-    ['Граф штрихов', seconds(graphMs)],
-    ['Сборка слоёв SVG', seconds(layersVec.stats.ms)]
+    ['frameAnalysis', seconds(m.regMs)],
+    ['maskAnalysis', seconds(m.maskMs)],
+    ...(m.mask ? [['subjectAnalysis', seconds(m.regS2Ms)]] : []),
+    ['lineGraph', seconds(m.graphMs)],
+    ['svgAssembly', seconds(m.layerMs)]
   ]);
-  const classPct = graph.classPix.map(v => `${(v / N * 100).toFixed(1)}%`);
-  const lc = graph.lineClassCounts;
-  const maskText = stage1
-    ? `Объект ${(stage1.stats.objectPx / N * 100).toFixed(1)}% · фон ${(stage1.stats.bgPx / N * 100).toFixed(1)}% · просветы ${stage1.stats.pockets} (${number.format(stage1.stats.pocketPx)} px) · граница ${number.format(stage1.stats.contourPx)} px`
-    : 'Уточнение маски выключено';
+  const [bg, shadow, fg, detail] = Array.from(m.classPix, percentage);
+  const lc = m.lineCounts;
+  const maskText = m.mask
+    ? `${t('subject')} ${percentage(m.mask.objectPx)} · ${t('background')} ${percentage(m.mask.bgPx)} · ${t('pockets')} ${number(m.mask.pockets)} (${number(m.mask.pocketPx)} px) · ${t('boundary')} ${number(m.mask.contourPx)} px`
+    : t('refineOff');
+  const subject = m.mask ? ` · ${t('subject')}: K = ${m.subjectK}, ${number(m.subjectRegions)} ${t('regions')}` : '';
   $('statDiagnostics').innerHTML =
     `<p>${maskText}</p>` +
-    `<p>Кадр: K = ${reg.palette.nodeCount}, регионов ${number.format(reg.R)}${stage1 ? ` · объект: K = ${regS2.palette.nodeCount}, регионов ${number.format(regS2.R)}` : ''} · слито ${number.format(regS2.merged)}</p>` +
-    `<p>Классы регионов: BG ${classPct[0]} · SHADOW ${classPct[1]} · FG ${classPct[2]} · DETAIL ${classPct[3]}</p>` +
-    `<p>Штрихи: внешние ${lc.outer} · контур ${contourPaths.length} · внутренние ${lc.internal} · детали ${lc.detail} · шум ${lc.noise} · светлые ${lightPaths.length}</p>` +
-    `<p>Подложка: контуров ${layersVec.underlay.loops} · RGB ${layersVec.lineRgb.join(', ')}</p>`;
+    `<p>${t('frame')}: K = ${m.frameK}, ${number(m.frameRegions)} ${t('regions')}${subject} · ${t('merged')} ${number(m.merged)}</p>` +
+    `<p>${t('regionClasses')}: BG ${bg} · SHADOW ${shadow} · FG ${fg} · DETAIL ${detail}</p>` +
+    `<p>${t('lines')}: ${t('outer')} ${number(lc.outer)} · ${t('contour')} ${number(m.contours)} · ${t('inner')} ${number(lc.internal)} · ${t('detail')} ${number(lc.detail)} · ${t('noise')} ${number(lc.noise)} · ${t('light')} ${number(m.lightLines)}</p>` +
+    `<p>${t('underlay')}: ${number(m.underlayLoops)} ${t('loops')} · RGB ${m.rgb.join(', ')}</p>`;
   $('stats').hidden = false;
-  setStatus('Готово.');
 }
 
 $('file').addEventListener('change', e => { const f = e.target.files[0]; if (f) loadFile(f); });
 $('run').addEventListener('click', () => runPipeline());
 
 const autoIds = [
-  'maxdim', 'removeBg', 'shadowFlood', 'useGraphSil', 'bgtol', 'bgrim',
+  'maxdim', 'frameMode', 'blendMax', 'snapTol', 'removeBg', 'shadowFlood', 'useGraphSil', 'bgtol', 'bgrim',
   'lineR', 'lineT', 'smoothL', 'outerL', 'outerW', 'maxW', 'lineMin',
   'lightOn', 'lightT', 'epsL', 'cornerL',
   'regMethod', 'regKauto', 'regK', 'regEpochs', 'regClean', 'regMinArea', 'regTol', 'regSim',
@@ -643,8 +701,13 @@ const autoIds = [
 ];
 for (const id of autoIds) {
   const el = $(id);
-  el.addEventListener('input', () => { syncLabels(); scheduleRun(); });
-  el.addEventListener('change', () => { syncLabels(); scheduleRun(); });
+  const onChange = () => {
+    if (id === 'frameMode') applyFrameMode();
+    syncLabels();
+    scheduleRun();
+  };
+  el.addEventListener('input', onChange);
+  el.addEventListener('change', onChange);
 }
 
 $('dlSvg').addEventListener('click', () => {
@@ -769,4 +832,14 @@ document.querySelectorAll('.panel canvas').forEach(c => {
 modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
 window.addEventListener('keydown', e => { if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeModal(); });
 
-syncLabels();
+function updateLanguage(value) {
+  setLanguage(value);
+  $('language').value = language;
+  syncLabels();
+  setStatus(state.status);
+  renderPaletteTitle();
+  renderMetrics();
+}
+
+$('language').addEventListener('change', event => updateLanguage(event.target.value));
+updateLanguage(initialLanguage());

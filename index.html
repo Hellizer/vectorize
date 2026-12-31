@@ -8,131 +8,149 @@
 </head>
 <body>
 <header class="app-header">
-  <h1>Flat Colors</h1>
-  <p>Растровое изображение в редактируемый SVG</p>
+  <div>
+    <h1>Flat Colors</h1>
+    <p data-i18n="tagline">Растровое изображение в редактируемый SVG</p>
+  </div>
+  <select id="language" aria-label="Язык интерфейса" data-i18n-aria="language">
+    <option value="ru" lang="ru">RU</option>
+    <option value="en" lang="en">EN</option>
+  </select>
 </header>
 
 <div class="controls workspace-controls">
-  <input type="file" id="file" accept="image/*" aria-label="Исходное изображение">
-  <label>Размер обработки
-    <select id="maxdim"><option value="900">900</option><option value="1400" selected>1400</option><option value="0">нативная</option></select>
+  <input type="file" id="file" accept="image/*" aria-label="Исходное изображение" data-i18n-aria="image">
+  <label><span data-i18n="size">Размер обработки</span>
+    <select id="maxdim"><option value="900">900</option><option value="1400" selected>1400</option><option value="0" data-i18n="native">Исходный</option></select>
   </label>
-  <button id="run">Пересчитать</button>
-  <button id="dlLayers" class="primary">Скачать SVG (слои)</button>
+  <label><span data-i18n="mode">Режим</span>
+    <select id="frameMode">
+      <option value="cutout" selected data-i18n="cutout">С удалением фона</option>
+      <option value="full" data-i18n="full">Полный кадр</option>
+    </select>
+  </label>
+  <label title="Максимальная площадь региона, который поглощается как AA-кайма у контура (только «Полный кадр»)" data-i18n-title="fringeHint"><span data-i18n="fringe">Чистка каймы</span>
+    <input type="range" id="blendMax" min="400" max="1200" step="400" value="1200" disabled><span id="blendMaxv">1200</span>
+  </label>
+  <label title="Допуск выпрямления в пикселях. Включает подгонку прямых и эллипсов в режиме «Полный кадр». 0 отключает обработку геометрии." data-i18n-title="straightHint"><span data-i18n="straight">Прямые</span>
+    <input type="range" id="snapTol" min="0" max="1.2" step="0.1" value="0.8" disabled><span id="snapTolv">0.8</span>
+  </label>
+  <button id="run" data-i18n="run">Пересчитать</button>
+  <button id="dlLayers" class="primary" data-i18n="downloadLayers">Скачать SVG (слои)</button>
 </div>
 
 <details class="adv">
-  <summary>Удаление фона</summary>
+  <summary data-i18n="backgroundRemoval">Удаление фона</summary>
   <div class="controls sub">
-    <label><input type="checkbox" id="removeBg" checked> Обход фона от краёв</label>
-    <label><input type="checkbox" id="shadowFlood" checked> Учитывать тени и градиент</label>
-    <label><input type="checkbox" id="useGraphSil" checked> Уточнять маску и вырезать просветы</label>
+    <label><input type="checkbox" id="removeBg" checked><span data-i18n="flood">Обход фона от краёв</span></label>
+    <label><input type="checkbox" id="shadowFlood" checked><span data-i18n="shadows">Учитывать тени и градиент</span></label>
+    <label><input type="checkbox" id="useGraphSil" checked><span data-i18n="refine">Уточнять маску и вырезать просветы</span></label>
   </div>
   <div class="controls sub">
-    <label>Допуск цвета фона <input type="range" id="bgtol" min="0.5" max="4" step="0.1" value="1.5"><span id="bgtolv">1.5</span></label>
-    <label>Кайма, px <input type="range" id="bgrim" min="0" max="4" step="1" value="2"><span id="bgrimv">2</span></label>
+    <label><span data-i18n="backgroundTolerance">Допуск цвета фона</span> <input type="range" id="bgtol" min="0.5" max="4" step="0.1" value="1.5"><span id="bgtolv">1.5</span></label>
+    <label><span data-i18n="rim">Кайма, px</span> <input type="range" id="bgrim" min="0" max="4" step="1" value="2"><span id="bgrimv">2</span></label>
   </div>
   <div class="controls sub">
-    <label>Доля границы тени с фоном <input type="range" id="s1_valley" min="0.05" max="0.8" step="0.05" value="0.30"><span id="s1_valleyv">0.30</span></label>
-    <label>Контраст границы просвета, ΔE <input type="range" id="s1_delta" min="5" max="25" step="1" value="10"><span id="s1_deltav">10</span></label>
-    <label>Допуск цвета просвета, ΔE <input type="range" id="s1_pocket" min="5" max="25" step="1" value="12"><span id="s1_pocketv">12</span></label>
-  </div>
-</details>
-
-<details class="adv">
-  <summary>Линии и контуры</summary>
-  <div class="controls sub">
-    <label>Радиус поиска тёмных линий <input type="range" id="lineR" min="1" max="5" step="1" value="2"><span id="lineRv">2</span></label>
-    <label>Порог тёмных линий <input type="range" id="lineT" min="0.02" max="0.25" step="0.005" value="0.085"><span id="lineTv">0.085</span></label>
-    <label>Сглаживание яркости, px <input type="range" id="smoothL" min="0" max="4" step="0.25" value="1"><span id="smoothLv">1.00</span></label>
-  </div>
-  <div class="controls sub">
-    <label>внешний контур L &lt; <input type="range" id="outerL" min="0.20" max="0.60" step="0.02" value="0.40"><span id="outerLv">0.40</span></label>
-    <label>внешняя полоса px <input type="range" id="outerW" min="0" max="12" step="0.5" value="6"><span id="outerWv">6</span></label>
-    <label>толщина линии ≤ px <input type="range" id="maxW" min="3" max="16" step="0.5" value="9"><span id="maxWv">9</span></label>
-    <label>мин. длина px <input type="range" id="lineMin" min="2" max="30" step="1" value="8"><span id="lineMinv">8</span></label>
-  </div>
-  <div class="controls sub">
-    <label><input type="checkbox" id="lightOn" checked> светлые линии</label>
-    <label>порог <input type="range" id="lightT" min="0.02" max="0.20" step="0.01" value="0.09"><span id="lightTv">0.09</span></label>
-    <label>ε линии <input type="range" id="epsL" min="0.3" max="2" step="0.1" value="0.8"><span id="epsLv">0.8</span></label>
-    <label>угол &gt; <input type="range" id="cornerL" min="20" max="120" step="5" value="55"><span id="cornerLv">55°</span></label>
+    <label><span data-i18n="shadowBoundary">Доля границы тени с фоном</span> <input type="range" id="s1_valley" min="0.05" max="0.8" step="0.05" value="0.30"><span id="s1_valleyv">0.30</span></label>
+    <label><span data-i18n="pocketContrast">Контраст границы просвета, ΔE</span> <input type="range" id="s1_delta" min="5" max="25" step="1" value="10"><span id="s1_deltav">10</span></label>
+    <label><span data-i18n="pocketTolerance">Допуск цвета просвета, ΔE</span> <input type="range" id="s1_pocket" min="5" max="25" step="1" value="12"><span id="s1_pocketv">12</span></label>
   </div>
 </details>
 
 <details class="adv">
-  <summary>Палитра анализа фона и линий</summary>
-  <p class="setting-note">K задаёт число цветов для анализа кадра и объекта. SVG-заливки используют отдельную палитру с K = 64.</p>
+  <summary data-i18n="linework">Линии и контуры</summary>
   <div class="controls sub">
-    <label>метод
+    <label><span data-i18n="darkRadius">Радиус поиска тёмных линий</span> <input type="range" id="lineR" min="1" max="5" step="1" value="2"><span id="lineRv">2</span></label>
+    <label><span data-i18n="darkThreshold">Порог тёмных линий</span> <input type="range" id="lineT" min="0.02" max="0.25" step="0.005" value="0.085"><span id="lineTv">0.085</span></label>
+    <label><span data-i18n="smoothing">Сглаживание яркости, px</span> <input type="range" id="smoothL" min="0" max="4" step="0.25" value="1"><span id="smoothLv">1.00</span></label>
+  </div>
+  <div class="controls sub">
+    <label><span data-i18n="outerLightness">Внешний контур L &lt;</span> <input type="range" id="outerL" min="0.20" max="0.60" step="0.02" value="0.40"><span id="outerLv">0.40</span></label>
+    <label><span data-i18n="outerBand">Внешняя полоса, px</span> <input type="range" id="outerW" min="0" max="12" step="0.5" value="6"><span id="outerWv">6</span></label>
+    <label><span data-i18n="lineWidth">Макс. толщина линии, px</span> <input type="range" id="maxW" min="3" max="16" step="0.5" value="9"><span id="maxWv">9</span></label>
+    <label><span data-i18n="lineLength">Мин. длина линии, px</span> <input type="range" id="lineMin" min="2" max="30" step="1" value="8"><span id="lineMinv">8</span></label>
+  </div>
+  <div class="controls sub">
+    <label><input type="checkbox" id="lightOn" checked><span data-i18n="lightLines">Светлые линии</span></label>
+    <label><span data-i18n="lightThreshold">Порог светлых линий</span> <input type="range" id="lightT" min="0.02" max="0.20" step="0.01" value="0.09"><span id="lightTv">0.09</span></label>
+    <label><span data-i18n="lineTolerance">Допуск линии ε</span> <input type="range" id="epsL" min="0.3" max="2" step="0.1" value="0.8"><span id="epsLv">0.8</span></label>
+    <label><span data-i18n="corner">Угол &gt;</span> <input type="range" id="cornerL" min="20" max="120" step="5" value="55"><span id="cornerLv">55°</span></label>
+  </div>
+</details>
+
+<details class="adv">
+  <summary data-i18n="analysisPalette">Палитра анализа фона и линий</summary>
+  <p class="setting-note" data-i18n="paletteNote">K задаёт число цветов для анализа кадра и объекта. SVG-заливки используют отдельную палитру с K = 64.</p>
+  <div class="controls sub">
+    <label><span data-i18n="method">Метод</span>
       <select id="regMethod">
-        <option value="ring" selected>SOM кольцо</option>
-        <option value="grid">SOM сетка</option>
+        <option value="ring" selected data-i18n="somRing">SOM кольцо</option>
+        <option value="grid" data-i18n="somGrid">SOM сетка</option>
         <option value="kmeans">k-means++</option>
       </select>
     </label>
-    <label><input type="checkbox" id="regKauto" checked> Подбирать K автоматически</label>
-    <label>K анализа <input type="range" id="regK" min="4" max="256" value="64" disabled><span id="regKv">авто</span></label>
-    <label>эпох <input type="range" id="regEpochs" min="4" max="40" value="20"><span id="regEpochsv">20</span></label>
-    <label>чистка AA <input type="range" id="regClean" min="0" max="3" step="1" value="1"><span id="regCleanv">1</span></label>
+    <label><input type="checkbox" id="regKauto" checked><span data-i18n="autoK">Подбирать K автоматически</span></label>
+    <label><span data-i18n="analysisK">K анализа</span> <input type="range" id="regK" min="4" max="256" value="64" disabled><span id="regKv">авто</span></label>
+    <label><span data-i18n="epochs">Эпохи</span> <input type="range" id="regEpochs" min="4" max="40" value="20"><span id="regEpochsv">20</span></label>
+    <label><span data-i18n="aaCleanup">Чистка AA</span> <input type="range" id="regClean" min="0" max="3" step="1" value="1"><span id="regCleanv">1</span></label>
   </div>
   <div class="controls sub">
-    <label>minArea <input type="range" id="regMinArea" min="0" max="0.2" step="0.005" value="0.02"><span id="regMinAreav">0.020%</span></label>
-    <label>tol ΔE <input type="range" id="regTol" min="0" max="20" step="0.5" value="12"><span id="regTolv">12.0</span></label>
-    <label>sim ΔE <input type="range" id="regSim" min="0" max="10" step="0.5" value="2.5"><span id="regSimv">2.5</span></label>
+    <label><span data-i18n="minArea">Мин. площадь региона</span> <input type="range" id="regMinArea" min="0" max="0.2" step="0.005" value="0.02"><span id="regMinAreav">0.020%</span></label>
+    <label><span data-i18n="colorTolerance">Допуск цвета, ΔE</span> <input type="range" id="regTol" min="0" max="20" step="0.5" value="12"><span id="regTolv">12.0</span></label>
+    <label><span data-i18n="colorSimilarity">Сходство цвета, ΔE</span> <input type="range" id="regSim" min="0" max="10" step="0.5" value="2.5"><span id="regSimv">2.5</span></label>
   </div>
 </details>
 
 <div class="result-toolbar">
   <div class="status" id="status" role="status">Загрузите изображение.</div>
   <div class="controls">
-    <button id="dlSvg">Скачать SVG (штрихи)</button>
-    <button id="dlPng">Скачать PNG (наложение)</button>
+    <button id="dlSvg" data-i18n="downloadLines">Скачать SVG (штрихи)</button>
+    <button id="dlPng" data-i18n="downloadOverlay">Скачать PNG (наложение)</button>
   </div>
 </div>
 
 <div class="panel result-previews">
-  <div><span class="label">Оригинал</span><canvas id="orig"></canvas></div>
-  <div><span class="label">Слойный SVG</span><canvas id="layersVec"></canvas></div>
+  <div><span class="label" data-i18n="original">Оригинал</span><canvas id="orig"></canvas></div>
+  <div><span class="label" data-i18n="layeredSvg">Слойный SVG</span><canvas id="layersVec"></canvas></div>
   <div id="underlayPanel">
-    <span class="label">Наложение подложки</span>
-    <canvas id="underlayOverlay" tabindex="0" aria-label="Наложение подложки, Enter для увеличения"></canvas>
+    <span class="label" data-i18n="underlayOverlay">Наложение подложки</span>
+    <canvas id="underlayOverlay" tabindex="0" aria-label="Наложение подложки, Enter для увеличения" data-i18n-aria="overlayZoom"></canvas>
     <div id="underlayControls" class="controls underlay-controls">
-      <label>Фон
+      <label><span data-i18n="background">Фон</span>
         <select id="underlaySource" disabled>
-          <option value="original">Оригинал</option>
-          <option value="mask">Маска подложки</option>
+          <option value="original" data-i18n="original">Оригинал</option>
+          <option value="mask" data-i18n="underlayMask">Маска подложки</option>
         </select>
       </label>
-      <label>Непрозрачность
+      <label><span data-i18n="opacity">Непрозрачность</span>
         <input id="underlayOpacity" type="range" min="0" max="100" value="50" disabled>
         <output id="underlayOpacityValue" for="underlayOpacity">50%</output>
       </label>
-      <label class="loupe-control"><input id="underlayLoupeEnabled" type="checkbox" checked> Лупа ×4</label>
+      <label class="loupe-control"><input id="underlayLoupeEnabled" type="checkbox" checked><span data-i18n="loupe">Лупа ×4</span></label>
     </div>
   </div>
 </div>
 
-<section class="stats" id="stats" aria-label="Результаты обработки" hidden>
+<section class="stats" id="stats" aria-label="Результаты обработки" data-i18n-aria="results" hidden>
   <dl class="stat-grid" id="statSummary"></dl>
   <dl class="stat-timings" id="statTimings"></dl>
   <details class="stat-details">
-    <summary>Диагностика фона, регионов и линий</summary>
+    <summary data-i18n="diagnostics">Диагностика фона, регионов и линий</summary>
     <div id="statDiagnostics"></div>
   </details>
 </section>
 <details class="adv debug-previews">
-  <summary>Диагностические превью и палитра анализа</summary>
+  <summary data-i18n="debugPreviews">Диагностические превью и палитра анализа</summary>
   <div class="panel">
-    <div><span class="label">Разметка фона и просветов</span><canvas id="stage1"></canvas></div>
-    <div><span class="label">Силуэт</span><canvas id="matte"></canvas></div>
-    <div><span class="label">Отклик тёмных линий</span><canvas id="valley"></canvas></div>
-    <div><span class="label">Маска линий и контур</span><canvas id="mask"></canvas></div>
-    <div><span class="label">Карта регионов</span><canvas id="platesReg"></canvas></div>
-    <div><span class="label">Классы регионов</span><canvas id="regionClasses"></canvas></div>
-    <div><span class="label">Скелет линий</span><canvas id="skel"></canvas></div>
-    <div><span class="label">Векторные штрихи</span><canvas id="vector"></canvas></div>
-    <div><span class="label">Штрихи на оригинале</span><canvas id="overlay"></canvas></div>
+    <div><span class="label" data-i18n="pocketMap">Разметка фона и просветов</span><canvas id="stage1"></canvas></div>
+    <div><span class="label" data-i18n="silhouette">Силуэт</span><canvas id="matte"></canvas></div>
+    <div><span class="label" data-i18n="darkResponse">Отклик тёмных линий</span><canvas id="valley"></canvas></div>
+    <div><span class="label" data-i18n="lineMask">Маска линий и контур</span><canvas id="mask"></canvas></div>
+    <div><span class="label" data-i18n="regionMap">Карта регионов</span><canvas id="platesReg"></canvas></div>
+    <div><span class="label" data-i18n="regionClasses">Классы регионов</span><canvas id="regionClasses"></canvas></div>
+    <div><span class="label" data-i18n="skeleton">Скелет линий</span><canvas id="skel"></canvas></div>
+    <div><span class="label" data-i18n="vectorLines">Векторные штрихи</span><canvas id="vector"></canvas></div>
+    <div><span class="label" data-i18n="lineOverlay">Штрихи на оригинале</span><canvas id="overlay"></canvas></div>
   </div>
   <div class="palette-box"><span class="label" id="palTitle">Палитра анализа</span><div class="palette" id="palette"></div></div>
 </details>
@@ -144,6 +162,6 @@
   </div>
 </div>
 
-<script type="module" src="./src/main.js"></script>
+<script type="module" src="./src/main.js?v=8"></script>
 </body>
 </html>

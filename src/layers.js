@@ -6,7 +6,9 @@
 //
 // Апскейл маски → поле расстояний → marching squares → кривые Безье.
 
-import { buildRegions } from './regions.js';
+import { buildRegions } from './regions.js?v=2';
+import { ellipsePath } from './ellipse.js';
+import { alignEdges, darkEdges } from './parallel.js';
 import { oklabToRgb } from './color.js';
 import { rdpClosed, traceMaskLoops, traceSmoothLoops } from './trace.js';
 import { binaryDilate, loopArea, isNeedle, morphClose } from './cleanup.js';
@@ -163,12 +165,33 @@ function fitRun(pts, out, fit) {
     }
     if (e < bestE) { bestE = e; bestP1 = q1; bestP2 = q2; bestKIdx = ki; }
   }
-  if (bestP1 && bestE <= FC.curveEps) { out.push(['C', bestP1, bestP2, p3]); return; }
+  if (bestP1 && bestE <= FC.curveEps) {
+    // У разреженного контура между соседними точками может поместиться
+    // целая петля Безье. Проверяем расстояние и в обратную сторону.
+    let valid = true;
+    if (fit.checkSpan && n <= 16) {
+      for (let j = 1; j < 16; j++) {
+        const q = _cubic(p0, bestP1, bestP2, p3, j/16);
+        if (distanceToCurveSegments(q, pts) > fit.checkSpan) { valid = false; break; }
+      }
+    }
+    if (valid) { out.push(['C', bestP1, bestP2, p3]); return; }
+  }
 
   // 3) сплит в худшей точке
   const splitI = Math.max(1, Math.min(n - 2, bestP1 ? bestKIdx : cIdx));
   fitRun(pts.slice(0, splitI + 1), out, fit);
   fitRun(pts.slice(splitI), out, fit);
+}
+
+function openCurve(pts, fit) {
+  const segs = [];
+  fitRun(pts, segs, fit);
+  let d = '';
+  for (const [type, ...points] of segs) {
+    d += type + points.map(p => p.x.toFixed(2) + ' ' + p.y.toFixed(2)).join(' ');
+  }
+  return d;
 }
 
 function polyToCurve(loop, fit) {
@@ -201,6 +224,10 @@ function polyToCurve(loop, fit) {
     }
     isCorner[i] = isMax;
   }
+  // Оба конца прямого ребра обязательны. fitRun выдаёт L для пары точек.
+  for (let i = 0; i < n; i++) {
+    if (pts[i].straight) isCorner[i] = isCorner[wrap(i + 1)] = true;
+  }
   let corners = [];
   for (let i = 0; i < n; i++) if (isCorner[i]) corners.push(i);
   if (corners.length === 1) {
@@ -211,14 +238,7 @@ function polyToCurve(loop, fit) {
 
   const fx = p => p.x.toFixed(2), fy = p => p.y.toFixed(2);
   let d = '';
-  const emit = (arr) => {
-    const segs = [];
-    fitRun(arr, segs, fit);
-    for (const s of segs) {
-      if (s[0] === 'L') d += 'L' + fx(s[1]) + ' ' + fy(s[1]);
-      else d += 'C' + fx(s[1]) + ' ' + fy(s[1]) + ' ' + fx(s[2]) + ' ' + fy(s[2]) + ' ' + fx(s[3]) + ' ' + fy(s[3]);
-    }
-  };
+  const emit = arr => { d += openCurve(arr, fit); };
 
   if (corners.length < 2) {
     const arr = pts.concat([pts[0]]);
@@ -237,6 +257,136 @@ function polyToCurve(loop, fit) {
     }
   }
   return d + 'Z';
+}
+
+// Ортогональная регрессия по ломаной. Интегрируем вдоль отрезков,
+// чтобы густые группы вершин после RDP не перетягивали прямую на себя.
+function fitStraight(p, a, b) {
+  let w = 0, x = 0, y = 0, xx = 0, yy = 0, xy = 0;
+  for (let i = a; i < b; i++) {
+    const u = p[i], v = p[i + 1];
+    const dx = v.x - u.x, dy = v.y - u.y, len = Math.hypot(dx, dy);
+    const mx = u.x + dx / 2, my = u.y + dy / 2;
+    w += len; x += len * mx; y += len * my;
+    xx += len * (mx * mx + dx * dx / 12);
+    yy += len * (my * my + dy * dy / 12);
+    xy += len * (mx * my + dx * dy / 12);
+  }
+  x /= w; y /= w;
+  const angle = Math.atan2(2 * (xy - w * x * y), xx - yy - w * (x * x - y * y)) / 2;
+  const nx = -Math.sin(angle), ny = Math.cos(angle);
+  return { nx, ny, c: nx * x + ny * y, end: b };
+}
+
+const lineOffset = (l, p) => l.nx * p.x + l.ny * p.y - l.c;
+
+function joinStraight(p, left, right, tol) {
+  if (!left && !right) return p;
+  const l = left || right, d = lineOffset(l, p);
+  if (!left || !right) return { x: p.x - d * l.nx, y: p.y - d * l.ny };
+  const det = left.nx * right.ny - left.ny * right.nx;
+  if (Math.abs(det) < 0.3) return p;
+  const q = { x: (left.c * right.ny - left.ny * right.c) / det,
+              y: (right.c * left.nx - right.nx * left.c) / det };
+  return _len(_sub(p, q)) <= tol ? q : p;
+}
+
+// Разрезаем кольцо по двум удалённым опорам. Так шов кольца может
+// оказаться внутри прямой. Неподходящие участки делим по худшей точке.
+function snapStraightLoop(loop, tol, minLen) {
+  const n = loop.length - 1;
+  if (n < 3 || tol <= 0) return loop;
+  function farthest(a) {
+    let best = 0, max = 0;
+    for (let i = 0; i < n; i++) {
+      const d = _len(_sub(loop[a], loop[i]));
+      if (d > max) { best = i; max = d; }
+    }
+    return best;
+  }
+  const start = farthest(0), mid = (farthest(start) - start + n) % n;
+  if (!mid) return loop;
+  const p = loop.slice(start, n).concat(loop.slice(0, start + 1));
+  if (_len(_sub(p[0], p[mid])) < minLen) return loop;
+  // На дуге короткие хорды тоже укладываются в допуск. Смотрим на
+  // продолжение с обеих сторон в пикселях, независимо от плотности RDP.
+  function endTurn(i, step, other) {
+    const origin = p[i], axis = _norm(_sub(p[other], origin));
+    for (let k = 1; k < n; k++) {
+      const v = _sub(p[(i + step * k + n) % n], origin);
+      const len = _len(v);
+      if (len >= 16) return Math.atan2(step * (axis.x * v.y - axis.y * v.x),
+                                       -(axis.x * v.x + axis.y * v.y));
+    }
+    return 0;
+  }
+  const stack = [[mid, n], [0, mid]], lines = new Map();
+  while (stack.length) {
+    const [a, b] = stack.pop(), u = p[a], v = p[b];
+    const len = _len(_sub(v, u));
+    let split = a, max = 0;
+    for (let i = a + 1; i < b; i++) {
+      const e = _chordDist(p[i], u, v);
+      if (e > max) { max = e; split = i; }
+    }
+    if (len >= minLen && max <= 2 * tol) {
+      const line = fitStraight(p, a, b);
+      let error = 0, signedArea = 0, prev = 0;
+      for (let i = a; i <= b; i++) {
+        const x = p[i].x - u.x, y = p[i].y - u.y;
+        const t = (x * (v.x - u.x) + y * (v.y - u.y)) / len;
+        error = Math.max(error, prev - t, Math.abs(lineOffset(line, p[i])));
+        prev = Math.max(prev, t);
+        if (i < b) signedArea += x * (p[i + 1].y - u.y) - y * (p[i + 1].x - u.x);
+      }
+      // У пологой дуги отклонения от хорды накапливаются с одним знаком.
+      const before = endTurn(a, -1, b), after = endTurn(b, 1, a);
+      const sharp = Number(Math.abs(before) > 0.72) + Number(Math.abs(after) > 0.72);
+      // Два плавных поворота в одну сторону характерны для эллипса.
+      const arc = !sharp && before * after > 0 && Math.min(Math.abs(before), Math.abs(after)) > 0.075;
+      const required = sharp === 2 ? minLen : sharp === 1 ? 2 * minLen : 4 * minLen;
+      if (!arc && len >= required && error <= tol && Math.abs(signedArea) / (2 * len) <= Math.min(0.65, tol)) {
+        lines.set(a, line);
+        continue;
+      }
+    }
+    if (split > a && (len >= minLen || max > minLen / 3)) stack.push([split, b], [a, split]);
+  }
+  if (!lines.size) return loop;
+  const indices = [];
+  for (let i = 0; i < n; i = lines.get(i)?.end ?? i + 1) indices.push(i);
+  if (indices.length < 3) return loop;
+  const out = indices.map((i, k) => {
+    const left = lines.get(indices[(k + indices.length - 1) % indices.length]);
+    const right = lines.get(i);
+    const q = joinStraight(p[i], left, right, tol);
+    return right ? { ...q, straight: true } : q;
+  });
+  out.push(out[0]);
+  // Пересечение или отказ от него могут сдвинуть концы относительно TLS.
+  // Проверяем фактический отрезок перед удалением промежуточных вершин.
+  const result = [];
+  for (let k = 0; k < indices.length; k++) {
+    const a = indices[k], line = lines.get(a);
+    if (line) {
+      for (let j = a + 1; j < line.end; j++) {
+        if (_chordDist(p[j], out[k], out[k + 1]) <= tol) continue;
+        out[k].straight = false;
+        break;
+      }
+    }
+    if (line && !out[k].straight) {
+      // Даже при откате сохраняем уже прямые длинные рёбра исходной ломаной.
+      for (let j = a; j < line.end; j++) {
+        const q = j === a ? out[k] : p[j];
+        const long = _len(_sub(p[j + 1], p[j])) >= 2 * minLen;
+        const corner = long && (Math.abs(endTurn(j, -1, j + 1)) > 0.72 || Math.abs(endTurn(j + 1, 1, j)) > 0.72);
+        result.push(corner ? { ...q, straight: true } : q);
+      }
+    } else result.push(out[k]);
+  }
+  result.push(result[0]);
+  return result;
 }
 
 function largestLoop(loops) {
@@ -338,7 +488,7 @@ function traceFineDetails({ data, L, W, H, fg, outerBand, lightInk, rootAt, sL, 
     const loops = FC.useSubpixel
       ? traceSmoothLoops(mask, bw, bh, { minArea: 0.6, eps: 0.22, scale: Math.max(3, getVS()) })
       : traceMaskLoops(mask, bw, bh).map(loop => rdpClosed(loop, 0.22));
-    addLayer(loops, x0, y0, count, rgb.map(v => Math.round(v / count)), fineDetailFit);
+    addLayer(loops, x0, y0, count, rgb.map(v => Math.round(v / count)), fineDetailFit, false);
   }
 }
 
@@ -355,7 +505,14 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     inkDarkC = 0.08,
     lightInkL = 0.80,
     lightInkC = 0.07,
-    dilateR = 0
+    dilateR = 0,
+    trainHalo = 0,
+    method = 'ring',
+    blendMaxArea = 0,
+    blendTol = 18,
+    blendPasses = 4,
+    snapTol = 0,
+    snapMinLen = 18
   } = opts;
   const celEps = FC.useSubpixel ? FC.celEps : simplifyEps;
   const underEps = FC.useSubpixel ? FC.underlayEps : underlayEps;
@@ -382,6 +539,19 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     : [0, 0, 0];
 
   const ink = new Uint8Array(N);
+  // Однотонная тёмная панель возле порога может распасться на россыпь
+  // ложных штрихов. Оставляем локальные минимумы и тёмные линии на светлом.
+  const darkPanel = (i, stride) => {
+    for (const step of [stride, -stride]) {
+      let k = 1;
+      for (; k <= 5; k++) {
+        const l = L[i+k*step];
+        if (l < inkDarkL-0.03 || l > inkDarkL+0.03) break;
+      }
+      if (k > 5) return true;
+    }
+    return false;
+  };
   for (let i = 0; i < N; i++) {
     if (!fg[i]) continue;
     const p = i * 3;
@@ -391,7 +561,12 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     if (lightInk) {
       if (L[i] > lightInkL && C < lightInkC) isInk = 1;
     } else {
-      if (L[i] < inkDarkL && C < inkDarkC) isInk = 1;
+      if (L[i] < inkDarkL && C < inkDarkC) {
+        const panel = snapTol > 0 && !raw[i] && L[i] >= inkDarkL-0.03 &&
+          i%W >= 5 && i%W < W-5 && i >= 5*W && i < N-5*W &&
+          darkPanel(i, 1) && darkPanel(i, W);
+        if (!panel) isInk = 1;
+      }
     }
     if (isInk) ink[i] = 1;
   }
@@ -427,10 +602,40 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
   for (let c = 0; c < nCel; c++) if (celAreas[c] >= minCel) { celsUsed++; celPx += celAreas[c]; }
 
   // --- 3) квантование внутри селеев
+  // trainHalo > 0: палитра обучается без каймы у ink-барьера (AA/полутон перехода),
+  // чтобы узлы SOM не тратились на промежуточные цвета; сама кайма получает
+  // ближайший цвет из внутренней палитры и сливается с соседями в RAG.
+  let trainMask = null;
+  if (trainHalo > 0) {
+    trainMask = new Uint8Array(N);
+    const nearInk = new Uint8Array(N);
+    for (let i = 0; i < N; i++) if (barrier[i]) nearInk[i] = 1;
+    for (let step = 0; step < trainHalo; step++) {
+      const add = [];
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        for (let x = 0; x < W; x++) {
+          const i = row + x;
+          if (!celMask[i] || nearInk[i]) continue;
+          if ((x > 0 && nearInk[i - 1]) || (x + 1 < W && nearInk[i + 1]) ||
+              (y > 0 && nearInk[i - W]) || (y + 1 < H && nearInk[i + W])) add.push(i);
+        }
+      }
+      for (const i of add) nearInk[i] = 1;
+    }
+    const interior = new Int32Array(nCel);
+    for (let i = 0; i < N; i++) if (celMask[i] && !nearInk[i]) interior[celComp[i]]++;
+    for (let i = 0; i < N; i++) {
+      const c = celComp[i];
+      if (c < 0 || celAreas[c] < minCel) continue;
+      const a = celAreas[c], keep = a < 64 || interior[c] < Math.max(4, a * 0.25);
+      if (keep || !nearInk[i]) trainMask[i] = 1;
+    }
+  }
   const smooth = smoothFillColors(data, lab, W, H, celMask, celComp);
   const reg = buildRegions({
-    ...smooth, W, H, mask: celMask,
-    opts: { method: 'ring', kAuto: false, K: Math.max(2, K), epochs: 20, target: 1.6, minAreaPct: 0.0005, tol: 0, sim: 0, cleanIters: 1, seed: 1 }
+    ...smooth, W, H, mask: celMask, trainMask: trainMask || undefined,
+    opts: { method, kAuto: false, K: Math.max(2, K), epochs: 20, target: 1.6, minAreaPct: 0.0005, tol: 0, sim: 0, cleanIters: 1, seed: 1 }
   });
   const R0 = reg.R, comp0 = reg.comp, area0 = reg.area;
 
@@ -479,12 +684,30 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     const dL = sL[a] / aa - sL[b] / ab, dA = sA[a] / aa - sA[b] / ab, dB = sB[a] / aa - sB[b] / ab;
     return Math.sqrt(dL * dL + dA * dA + dB * dB) * 100;
   };
+  // регионы, касающиеся барьера (ink/мелкие селеи): для них возможна абсорбция AA-каймы
+  const touchInk = new Uint8Array(R0);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      const r = comp0[i];
+      if (r < 0 || touchInk[r]) continue;
+      for (let yy = Math.max(0, y - 1); yy <= Math.min(H - 1, y + 1); yy++) {
+        const r2 = yy * W;
+        for (let xx = Math.max(0, x - 1); xx <= Math.min(W - 1, x + 1); xx++) {
+          const j = r2 + xx;
+          if (fg[j] && !celMask[j]) { touchInk[r] = 1; yy = H; break; }
+        }
+      }
+    }
+  }
   const unite = (a, b) => {
     a = find(a); b = find(b);
     if (a === b) return a;
     if (area[a] < area[b]) { const t = a; a = b; b = t; }
     par[b] = a;
     area[a] += area[b]; sL[a] += sL[b]; sA[a] += sA[b]; sB[a] += sB[b];
+    touchInk[a] |= touchInk[b];
     return a;
   };
 
@@ -541,6 +764,127 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
       }
       if (!absorbed) break;
     }
+    // 5c) абсорбция AA-каймы/переходных полос (blendMaxArea > 0):
+    // небольшой регион, цвет которого лежит на отрезке [ink, сосед] или [сосед A, сосед B],
+    // сливается с ближайшим «полюсом»-заливкой. Убирает серые ореолы у контуров и
+    // переходные ступени на стыках заливок, не трогая самостоятельные детали.
+    if (blendMaxArea > 0) {
+      // Протяжённая заливка между двумя линиями может быть планкой или
+      // рамой. Проверяем, сколько поперечных сечений ограничено чернилами.
+      const protectedBand = new Set();
+      if (snapTol > 0) {
+        const scan = (width, height, step, stride) => {
+          const counts = new Map();
+          for (let y = 0; y < height; y++) {
+            let start = -1;
+            for (let x = 0, i = y * stride; x < width; x++, i += step) {
+              if (!ink[i]) continue;
+              const span = x - start - 1;
+              if (start >= 0 && span >= 4 && span <= 16) {
+                const c = comp0[i - Math.ceil(span/2)*step];
+                if (c >= 0) {
+                  const r = find(c);
+                  if (area[r] <= blendMaxArea && area[r] >= 128) {
+                    const count = (counts.get(r) || 0) + 1;
+                    counts.set(r, count);
+                    if (count >= 36 && count * span >= 0.6 * area[r]) protectedBand.add(r);
+                  }
+                }
+              }
+              start = x;
+            }
+          }
+        };
+        scan(W,H,1,W); scan(H,W,W,1);
+      }
+      const colCache = new Map();
+      const colOf = (r) => {
+        let c = colCache.get(r);
+        if (!c) {
+          const a = area[r];
+          const rgb = oklabToRgb(sL[r] / a, sA[r] / a, sB[r] / a);
+          c = [Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])];
+          colCache.set(r, c);
+        }
+        return c;
+      };
+      const tol2 = blendTol * blendTol;
+      const isBlend = (P, A, B) => {
+        const dr = A[0] - B[0], dg = A[1] - B[1], db = A[2] - B[2];
+        const len2 = dr * dr + dg * dg + db * db;
+        if (len2 < 225) return false;
+        const t = ((P[0] - B[0]) * dr + (P[1] - B[1]) * dg + (P[2] - B[2]) * db) / len2;
+        if (!(t > 0.06 && t < 0.94)) return false;
+        const er = P[0] - (B[0] + t * dr), eg = P[1] - (B[1] + t * dg), eb = P[2] - (B[2] + t * db);
+        return er * er + eg * eg + eb * eb <= tol2;
+      };
+      const dist2 = (P, Q) => (P[0] - Q[0]) ** 2 + (P[1] - Q[1]) ** 2 + (P[2] - Q[2]) ** 2;
+      const blendLog = Array.isArray(opts._blendLog) ? opts._blendLog : null;
+      let blendMerged = 0;
+      for (let pass = 0; pass < blendPasses; pass++) {
+        const adj = new Array(R0).fill(null);
+        for (const e of edges) {
+          const a = find(e.a), b = find(e.b);
+          if (a === b) continue;
+          (adj[a] || (adj[a] = new Set())).add(b);
+          (adj[b] || (adj[b] = new Set())).add(a);
+        }
+        const cand = [];
+        for (let r = 0; r < R0; r++) if (find(r) === r && area[r] <= blendMaxArea) cand.push(r);
+        cand.sort((p, q) => area[p] - area[q]);
+        let merged = 0;
+        for (const r0 of cand) {
+          const r = find(r0);
+          if (r !== r0 || area[r] > blendMaxArea || protectedBand.has(r)) continue;
+          const nbs = adj[r];
+          if (!nbs || !nbs.size) continue;
+          const list = [];
+          const seenN = new Set();
+          for (const q of nbs) {
+            const n = find(q);
+            if (n === r || seenN.has(n) || area[n] < area[r]) continue;
+            seenN.add(n);
+            list.push(n);
+          }
+          if (!list.length) continue;
+          const P = colOf(r);
+          let target = -1;
+          if (touchInk[r]) {
+            for (const n of list) {
+              if (isBlend(P, lineRgb, colOf(n))) { target = n; break; }
+            }
+          }
+          if (target < 0) {
+            for (let i = 0; i < list.length && target < 0; i++) {
+              for (let j = i + 1; j < list.length; j++) {
+                const A = list[i], B = list[j];
+                const PA = colOf(A), PB = colOf(B);
+                if (!isBlend(P, PA, PB)) continue;
+                target = dist2(P, PA) <= dist2(P, PB) ? A : B;
+                break;
+              }
+            }
+          }
+          if (target < 0) continue;
+          if (blendLog) blendLog.push({ area: area[r], rgb: colOf(r), ink: !!touchInk[r], targetRgb: colOf(target), targetArea: area[target] });
+          const tRoot = unite(r, target);
+          for (const q of nbs) {
+            const n = find(q);
+            if (n === tRoot || n === r) continue;
+            (adj[n] || (adj[n] = new Set())).delete(r);
+            (adj[n] || (adj[n] = new Set())).add(tRoot);
+            (adj[tRoot] || (adj[tRoot] = new Set())).add(n);
+          }
+          adj[tRoot]?.delete(r);
+          adj[r] = null;
+          colCache.delete(r); colCache.delete(tRoot);
+          merged++; blendMerged++;
+        }
+        if (!merged) break;
+      }
+      // blendMerged используется только для отладки
+      opts._blendMerged = blendMerged;
+    }
   }
 
   // --- 6) финальные слои: bbox, средний цвет, контуры, путь
@@ -557,12 +901,22 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     if (x > bb[2]) bb[2] = x; if (y > bb[3]) bb[3] = y;
     bb[4]++;
   }
-  const layers = [];
+  const layers = [], pending = [];
   let ptsSum = 0, ptsMax = 0, le8 = 0, le16 = 0;
-  const addLayer = (loops, x0, y0, area, rgb, fit) => {
+  const addLayer = (loops, x0, y0, area, rgb, fit, snap = true) => {
     if (!loops.length) return;
-    const placed = loops.map(loop => loop.map(p => ({ x: p.x + x0, y: p.y + y0 })));
-    const d = placed.map(loop => polyToCurve(loop, fit)).join('');
+    const placed = loops.map(loop => {
+      const sh = loop.map(p => ({ x: p.x + x0, y: p.y + y0 }));
+      if (!snap || !(snapTol > 0)) return sh;
+      const ellipse = ellipsePath(sh, snapTol, rest => openCurve(rest, fit));
+      if (ellipse) { sh.ellipse = ellipse; return sh; }
+      return snapStraightLoop(sh, snapTol, snapMinLen);
+    });
+    if (snap && snapTol > 0) pending.push({placed, area, rgb, fit: { ...fit, checkSpan: Math.min(1.3, fit.curveContourEps ?? 1.3) }});
+    else emitLayer(placed, area, rgb, fit);
+  };
+  const emitLayer = (placed, area, rgb, fit) => {
+    const d = placed.map(loop => loop.ellipse || polyToCurve(loop, fit)).join('');
     if (!d) return;
     const poly = largestLoop(placed);
     layers.push({ area, rgb, poly, d });
@@ -602,8 +956,18 @@ export function buildLayerVector({ data, lab, L, W, H, fg, la, opts = {} }) {
     const rgb = oklabToRgb(sL[r] / area[r], sA[r] / area[r], sB[r] / area[r]);
     addLayer(loops, x0, y0, a, rgb.map(Math.round), fit);
   }
+  if (pending.length) {
+    alignEdges(pending.flatMap(l => l.placed), ink, W, H, snapTol);
+    for (const l of pending) emitLayer(l.placed, l.area, l.rgb, l.fit);
+  }
   layers.sort((p, q) => q.area - p.area);
   traceFineDetails({ data, L, W, H, fg, outerBand: la.outerBand, lightInk, rootAt, sL, area }, addLayer);
+  if (!lightInk && pending.length) {
+    const before = layers.length;
+    darkEdges(pending.flatMap(l => l.placed), data, L, ink, W, H, snapTol, layers);
+    const added = layers.length-before;
+    ptsSum += 5*added; le8 += added; le16 += added;
+  }
   const layersCount = layers.length;
 
   // --- 7) подложка
