@@ -1,7 +1,7 @@
 const english = {
   tagline: 'Raster images to editable SVG',
   language: 'Interface language',
-  image: 'Source image',
+  chooseFile: 'Choose file',
   size: 'Processing size',
   native: 'Original size',
   mode: 'Mode',
@@ -71,6 +71,7 @@ const english = {
 };
 
 const dynamic = {
+  noFile: ['Файл не выбран', 'No file selected'],
   idle: ['Загрузите изображение.', 'Upload an image.'],
   processing: ['Считаю…', 'Processing…'],
   ready: ['Готово.', 'Ready.'],

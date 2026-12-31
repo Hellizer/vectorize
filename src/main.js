@@ -7,7 +7,7 @@ import { buildRegions } from './regions.js';
 import { buildGraph } from './graph.js';
 import { buildStage1Mask, S1 } from './mask.js';
 import { buildLayerVector, makeLayerSvg } from './layers.js?v=4';
-import { initialLanguage, language, setLanguage, t } from './i18n.js';
+import { initialLanguage, language, setLanguage, t } from './i18n.js?v=2';
 
 const $ = id => document.getElementById(id);
 const state = { img: null, fileName: 'image', last: null, status: 'idle', palette: null, metrics: null };
@@ -689,7 +689,18 @@ function renderMetrics() {
   $('stats').hidden = false;
 }
 
-$('file').addEventListener('change', e => { const f = e.target.files[0]; if (f) loadFile(f); });
+function renderFileName() {
+  const name = $('file').files[0]?.name;
+  $('selectedFile').textContent = name ?? t('noFile');
+  $('selectedFile').title = name ?? '';
+}
+
+$('chooseFile').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', event => {
+  renderFileName();
+  const file = event.target.files[0];
+  if (file) loadFile(file);
+});
 $('run').addEventListener('click', () => runPipeline());
 
 const autoIds = [
@@ -835,6 +846,7 @@ window.addEventListener('keydown', e => { if (e.key === 'Escape' && !modal.class
 function updateLanguage(value) {
   setLanguage(value);
   $('language').value = language;
+  renderFileName();
   syncLabels();
   setStatus(state.status);
   renderPaletteTitle();

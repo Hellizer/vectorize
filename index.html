@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Flat Colors</title>
-<link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./styles.css?v=2">
 </head>
 <body>
 <header class="app-header">
@@ -19,7 +19,11 @@
 </header>
 
 <div class="controls workspace-controls">
-  <input type="file" id="file" accept="image/*" aria-label="Исходное изображение" data-i18n-aria="image">
+  <div class="file-picker">
+    <button type="button" id="chooseFile" data-i18n="chooseFile" aria-describedby="selectedFile">Выбрать файл</button>
+    <output id="selectedFile">Файл не выбран</output>
+    <input type="file" id="file" accept="image/*" hidden>
+  </div>
   <label><span data-i18n="size">Размер обработки</span>
     <select id="maxdim"><option value="900">900</option><option value="1400" selected>1400</option><option value="0" data-i18n="native">Исходный</option></select>
   </label>
@@ -162,6 +166,6 @@
   </div>
 </div>
 
-<script type="module" src="./src/main.js?v=8"></script>
+<script type="module" src="./src/main.js?v=9"></script>
 </body>
 </html>
